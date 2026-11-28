@@ -32,6 +32,7 @@ show_menu() {
     echo "7. 将使用自定义证书的站点改为letsencrypt证书"
     echo "8. 清理数据库_record_history表（分析生成清理SQL）"
     echo "9. 按名称正则删除计划任务"
+    echo "10. 扫描 MySQL INVOKER 视图并生成修改 SQL"
     echo "========================================================"
 }
 
@@ -72,5 +73,8 @@ case $choice in
     ;;
 9)
     download_and_run arrange__delete_crontab_by_name_regex.sh
+    ;;
+10)
+    download_and_run_py arrange__scan_mysql_invoker_views.py
     ;;
 esac

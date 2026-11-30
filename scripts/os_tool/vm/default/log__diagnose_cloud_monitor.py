@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from glob import glob
 import json
@@ -234,16 +234,135 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def es_request(connection, path, query=None):
+    opener, headers, endpoint = connection
+    body = json.dumps(query).encode() if query is not None else None
+    request = Request(endpoint + path, data=body, headers=headers)
+    try:
+        with opener.open(request, timeout=4) as response:
+            result = json.load(response)
+        if isinstance(result, dict):
+            return result, None
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        return None, code
+    except (OSError, URLError, ValueError):
+        pass
+    return None, '连接失败、超时或响应无法解析'
+
+
+def report_es_write_checks(connection, target):
+    print('\n6. ES 写入端检查（只读）', flush=True)
+    if connection is None:
+        print('  无法从 Filebeat 配置确定 ES 地址或当前写入目标。')
+        return []
+    print(f'  ES 地址 {connection[2]}，按当前 UTC 月份检查 {target}')
+    index = quote(target, safe='')
+    findings = []
+
+    def check(label, path, missing=''):
+        result, error = es_request(connection, path)
+        if error in (401, 403):
+            print(f'  [待确认] {label}返回 HTTP {error}，Filebeat 凭据无法读取此项。')
+        elif error == 404 and missing:
+            print(f'  [待确认] {missing}')
+        elif error is not None:
+            detail = f'HTTP {error}' if isinstance(error, int) else error
+            print(f'  [待确认] {label}查询失败，{detail}。')
+        return result
+
+    streams = check('数据流元数据', f'/_data_stream/{index}?filter_path=data_streams.name,data_streams.indices.index_name',
+                    '未找到同名数据流，继续检查同名索引或别名。')
+    write_index = target
+    if streams:
+        for stream in streams.get('data_streams', []):
+            backing = stream.get('indices', [])
+            if stream.get('name') == target and backing:
+                write_index = backing[-1]['index_name']
+                print(f'  当前写入索引 {write_index}')
+                break
+    if write_index == target:
+        aliases = check('写入别名', f'/_alias/{index}',
+                        '未找到同名别名，继续按独立索引检查。')
+        if aliases:
+            alias_targets = {name: item['aliases'][target] for name, item in aliases.items()
+                             if target in item.get('aliases', {})}
+            for name, flags in alias_targets.items():
+                if flags.get('is_write_index', len(alias_targets) == 1):
+                    write_index = name
+                    print(f'  别名的当前写入索引 {write_index}')
+                    break
+
+    health = check('目标分片', f'/_cluster/health/{quote(write_index, safe="")}?level=indices'
+                   '&timeout=3s&filter_path=status,timed_out,indices.*.status,indices.*.unassigned_primary_shards',
+                   '尚未解析到目标索引，需结合 Filebeat 日志判断是否创建失败。')
+    if health:
+        if health.get('timed_out'):
+            print('  [待确认] ES 健康检查超时。')
+        for name, details in health.get('indices', {}).items():
+            pending = details.get('unassigned_primary_shards')
+            status = details.get('status', '未知')
+            if pending is None:
+                print(f'  分片 {name}，状态 {status}')
+            else:
+                print(f'  分片 {name}，状态 {status}，未分配主分片 {pending}')
+            if pending or status == 'red':
+                findings.append(f'{name} 有主分片不可用')
+
+    block_names = ('write', 'read_only', 'read_only_allow_delete')
+    settings = check('目标索引写入限制', f'/{quote(write_index, safe="")}/_settings?flat_settings=true'
+                     '&filter_path=*.settings.index.blocks.*', '目标索引不存在，无法核对索引级写入限制。')
+    if settings is not None:
+        blocked = False
+        for name, details in settings.items():
+            for block in block_names:
+                if str(details.get('settings', {}).get(f'index.blocks.{block}', '')).lower() == 'true':
+                    findings.append(f'{name} 启用了 index.blocks.{block}')
+                    blocked = True
+        if not blocked:
+            print('  未检出目标索引的显式写入限制。')
+
+    cluster = check('集群写入限制', '/_cluster/state/blocks?filter_path=blocks.global')
+    if cluster is not None:
+        global_blocks = cluster.get('blocks', {}).get('global', {})
+        writes = [item.get('description', '未知限制') for item in global_blocks.values()
+                  if 'write' in item.get('levels', [])]
+        if writes:
+            findings.extend(f'集群写入限制 {item}' for item in writes)
+        else:
+            print('  未检出集群级写入限制。')
+
+    nodes = check('节点写入线程池', '/_nodes/stats/thread_pool?filter_path=_nodes.failed,nodes.*.name,'
+                  'nodes.*.thread_pool.write,nodes.*.thread_pool.write_coordination')
+    if nodes is not None:
+        print('  线程池统计（拒绝为节点启动以来的累计次数）')
+        if nodes.get('_nodes', {}).get('failed'):
+            print('  [待确认] 部分节点未返回线程池统计。')
+        for node in nodes.get('nodes', {}).values():
+            for pool in ('write', 'write_coordination'):
+                stats = node.get('thread_pool', {}).get(pool)
+                if stats:
+                    print(f'  {node.get("name", "未知节点")} {pool}，活动 {stats.get("active", "?")}，'
+                          f'排队 {stats.get("queue", "?")}，累计拒绝 {stats.get("rejected", "?")}')
+    for finding in findings:
+        print(f'  [异常] {finding}')
+    if not findings:
+        print('  已返回的检查项中未确认 ES 写入阻塞。要定位具体批量失败，仍需对应的状态码或 ES 日志。')
+    return findings
+
+
 def query_status(config, path, event):
+    write_target = None
     host = event.get('host')
     host_id = host.get('host_id') if isinstance(host, dict) else None
     add_time = event.get('add_time')
     if not isinstance(host_id, str) or not host_id or not isinstance(add_time, str) or not add_time:
-        return 'unknown', '本地记录缺少 host.host_id 或 add_time'
+        return 'unknown', '本地记录缺少 host.host_id 或 add_time', write_target
     try:
         sample_time = datetime.strptime(add_time, '%Y-%m-%d %H:%M:%S')
     except ValueError:
-        return 'unknown', '本地记录的 add_time 格式无法识别'
+        return 'unknown', '本地记录的 add_time 格式无法识别', write_target
     recent_cutoff = (sample_time - timedelta(seconds=MAX_SAMPLE_AGE)).strftime('%Y-%m-%d %H:%M:%S')
 
     es = config_block(config_block(config, 'output'), 'elasticsearch', 2)
@@ -255,25 +374,27 @@ def query_status(config, path, event):
             route = scalar(index)
             break
     if not route:
-        return 'unknown', f'导出配置中未识别到 {log_index} 的 ES 路由'
+        return 'unknown', f'导出配置中未识别到 {log_index} 的 ES 路由', write_target
     target = route.replace('%{+yyyy.MM}', '*')
     if not re.fullmatch(r'[a-z0-9._*-]+', target):
-        return 'unknown', 'ES 路由使用了动态字段，无法推导查询目标'
+        return 'unknown', 'ES 路由使用了动态字段，无法推导查询目标', write_target
+    current_month = datetime.now(timezone.utc).strftime('%Y.%m')
+    write_index = route.replace('%{+yyyy.MM}', current_month)
 
     hosts = re.findall(r'^    - ([^\n]+)$', config_block(es, 'hosts', 4), re.MULTILINE)
     if not hosts:
-        return 'unknown', '导出配置中未找到 ES 地址'
+        return 'unknown', '导出配置中未找到 ES 地址', write_target
     ssl_config = config_block(es, 'ssl', 4)
     proxy = config_value(es, 'proxy_url', 4)
     authorities = re.findall(r'^      - ([^\n]+)$', config_block(ssl_config, 'certificate_authorities', 6), re.M)
     if config_value(ssl_config, 'certificate', 6) or config_value(ssl_config, 'certificate_authorities', 6):
-        return 'unknown', 'Filebeat 使用自定义 TLS 证书配置，无法自动复用查询连接'
+        return 'unknown', 'Filebeat 使用自定义 TLS 证书配置，无法自动复用查询连接', write_target
     tls = ssl.create_default_context()
     try:
         for certificate in authorities:
             tls.load_verify_locations(cafile=scalar(certificate))
     except (OSError, ValueError):
-        return 'unknown', '无法加载 Filebeat 配置的 ES CA 证书'
+        return 'unknown', '无法加载 Filebeat 配置的 ES CA 证书', write_target
     protocols = {'http': proxy, 'https': proxy} if proxy else None
     if config_value(es, 'proxy_disable', 4) == 'true':
         protocols = {}
@@ -305,7 +426,7 @@ def query_status(config, path, event):
             protocol = config_value(es, 'protocol', 4) or 'http'
             endpoint = f'{protocol}://{endpoint}'
         parsed = urlsplit(endpoint)
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username:
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
             continue
         port = parsed.port or 9200
         hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
@@ -313,36 +434,34 @@ def query_status(config, path, event):
         endpoint = f'{parsed.scheme}://{hostname}:{port}'
         if prefix:
             endpoint += '/' + prefix
+        connection = (opener, headers, endpoint)
+        if not write_target and re.fullmatch(r'[a-z0-9._-]+', write_index):
+            write_target = (connection, write_index)
         path = '/' + quote(target, safe='*') + '/_search?allow_partial_search_results=false'
-        request = Request(endpoint + path, data=json.dumps(query).encode(), headers=headers)
-        try:
-            with opener.open(request, timeout=4) as response:
-                result = json.load(response)
-        except HTTPError as error:
-            status = f'ES 查询返回 HTTP {error.code}'
-            if error.code in (401, 403):
+        result, error = es_request(connection, path, query)
+        if error is not None:
+            status = f'ES 查询返回 HTTP {error}' if isinstance(error, int) else f'ES 查询{error}'
+            if error in (401, 403):
                 status += '，请检查 Filebeat 凭据的目标数据流读取权限'
-            error.close()
             continue
-        except (OSError, URLError, ValueError):
-            status = 'ES 查询连接失败、超时或返回无法解析的响应'
-            continue
+        if write_target:
+            write_target = (connection, write_index)
         try:
             hits = result['hits']['hits']
             confirmed = result['aggregations']['local_sample']['doc_count'] > 0
             recent_count = result['aggregations']['recent_samples']['doc_count']
         except (TypeError, KeyError):
-            return 'unknown', 'ES 查询响应缺少入库校验结果'
+            return 'unknown', 'ES 查询响应缺少入库校验结果', write_target
         latest = hits[0].get('_source', {}).get('add_time') if hits else None
         print(f'  查询目标 {target}，主机 {host_id}')
         if latest:
             print(f'  ES 最近入库记录的采集时间 {latest}')
         if confirmed:
-            return 'confirmed', f'已在 ES 核对到本地采样 {add_time}'
+            return 'confirmed', f'已在 ES 核对到本地采样 {add_time}', write_target
         if recent_count == 0:
-            return 'delayed', f'目标数据流未查到该主机 {recent_cutoff} 至 {add_time} 的采样'
-        return 'pending', f'目标数据流暂未查到本地采样 {add_time}'
-    return 'unknown', status
+            return 'delayed', f'目标数据流未查到该主机 {recent_cutoff} 至 {add_time} 的采样', write_target
+        return 'pending', f'目标数据流暂未查到本地采样 {add_time}', write_target
+    return 'unknown', status, write_target
 
 
 def report_recent_errors(log_dir):
@@ -383,6 +502,7 @@ def report_recent_errors(log_dir):
     messages = set()
     metrics_found = False
     master_missing = False
+    bulk_failed = False
     for timestamp, source, payload in sorted(recent, key=lambda item: item[0], reverse=True):
         if not isinstance(payload, dict):
             continue
@@ -390,6 +510,7 @@ def report_recent_errors(log_dir):
         message = payload.get('message')
         if isinstance(message, str) and SEND_ERRORS.search(message):
             master_missing |= 'master_not_discovered_exception' in message
+            bulk_failed |= 'temporary bulk send failure' in message.lower()
             # Index rejection details can contain the original event body.
             message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
             if message not in messages and len(messages) < 3:
@@ -412,7 +533,7 @@ def report_recent_errors(log_dir):
         print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
     if not metrics_found:
         print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
-    return master_missing
+    return master_missing, bulk_failed
 
 
 def report_progress(process, registry, sample, identity, position, committed):
@@ -441,6 +562,7 @@ def report_progress(process, registry, sample, identity, position, committed):
 def main():
     parser = argparse.ArgumentParser(description='主机到云监控链路检测')
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
+    parser.add_argument('--es-check', action='store_true', help='强制执行 ES 写入端只读检查')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('请以 root 运行，以便读取 Filebeat 进程和 registry')
@@ -544,9 +666,10 @@ def main():
         if output_status == 0:
             print('  此检查只验证连接和握手，实际写入以下方入库核对为准。')
     ingest, evidence = 'unknown', '缺少可查询的采样或 Filebeat 输出配置'
+    write_target = None
     if exported and event is not None:
         try:
-            ingest, evidence = query_status(exported, sample, event)
+            ingest, evidence, write_target = query_status(exported, sample, event)
         except (ValueError, OSError):
             evidence = '无法复用 Filebeat 的 ES 输出配置完成入库查询'
     print(f'  入库核对：{evidence}')
@@ -559,7 +682,10 @@ def main():
             report_progress(process, registry, sample, identity, position, committed)
 
     log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
-    master_missing = report_recent_errors(log_dir)
+    master_missing, bulk_failed = report_recent_errors(log_dir)
+    es_findings = []
+    if args.es_check or (output_status == 0 and (bulk_failed or ingest == 'delayed')):
+        es_findings = report_es_write_checks(*(write_target or (None, None)))
 
     print('\n-----------------------')
     print('分析结果')
@@ -569,6 +695,8 @@ def main():
                          '查看 cron 和 report-collector.log，确认采集脚本能生成新记录。'))
     if config_status or process is None:
         problems.append(('Filebeat 服务', '服务未运行或配置校验失败', '检查服务状态及 Filebeat 配置错误。'))
+    if es_findings:
+        problems.append(('ES 写入端', '；'.join(es_findings), '在 ES 上核查上述分片或写入限制的产生原因。'))
     if output_status:
         if master_missing:
             problems.append(('Filebeat → ES', 'ES 集群未发现主节点，Filebeat 输出失败',
@@ -584,6 +712,9 @@ def main():
         else:
             next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
         problems.append(('主机状态入库', evidence, next_step))
+    if bulk_failed and not output_status and not es_findings:
+        problems.append(('Filebeat 批量写入', '出现需要重试的批量写入失败',
+                         '按第 5 节的报错时间核对 ES 节点日志，确认失败请求的状态码和涉及的索引。'))
 
     if problems:
         for stage, problem, next_step in problems:

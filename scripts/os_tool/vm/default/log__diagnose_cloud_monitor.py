@@ -41,6 +41,7 @@ SEND_ERRORS = re.compile(
 BULK_ITEM_ERROR = re.compile(r'Bulk item insert failed \(i=\d+, status=(\d{3})\):\s*(.*)', re.I | re.S)
 SHARD_REFERENCE = re.compile(r'^\[([a-z0-9._-]{1,200})\]\[(\d{1,9})\]')
 SHARD_CORRUPTION = re.compile(r'corrupt_?index_?exception|translog_?corrupted_?exception', re.I)
+MONITOR_DATA_STREAMS = 'host-debian-*,host-pve-*,host-monitor-task-event'
 ANSI_STYLES = {'heading': '1;36', '正常': '1;32', '异常': '1;31', '待确认': '1;33'}
 
 
@@ -264,14 +265,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def es_request(connection, path, query=None):
+def es_request(connection, path, query=None, *, method=None, timeout=4, response_type=dict):
     opener, headers, endpoint = connection
     body = json.dumps(query).encode() if query is not None else None
-    request = Request(endpoint + path, data=body, headers=headers)
+    request = Request(endpoint + path, data=body, headers=headers, method=method)
     try:
-        with opener.open(request, timeout=4) as response:
+        with opener.open(request, timeout=timeout) as response:
             result = json.load(response)
-        if isinstance(result, dict):
+        if isinstance(result, response_type):
             return result, None
     except HTTPError as error:
         code = error.code
@@ -382,6 +383,178 @@ def report_es_write_checks(connection, target):
     return findings
 
 
+def es_connections(es):
+    hosts = re.findall(r'^    - ([^\n]+)$', config_block(es, 'hosts', 4), re.MULTILINE)
+    if not hosts:
+        raise ValueError('导出配置中未找到 ES 地址')
+    ssl_config = config_block(es, 'ssl', 4)
+    proxy = config_value(es, 'proxy_url', 4)
+    authorities = re.findall(r'^      - ([^\n]+)$', config_block(ssl_config, 'certificate_authorities', 6), re.M)
+    if config_value(ssl_config, 'certificate', 6) or config_value(ssl_config, 'certificate_authorities', 6):
+        raise ValueError('Filebeat 使用自定义 TLS 证书配置，无法自动复用查询连接')
+    tls = ssl.create_default_context()
+    try:
+        for certificate in authorities:
+            tls.load_verify_locations(cafile=scalar(certificate))
+    except (OSError, ValueError):
+        raise ValueError('无法加载 Filebeat 配置的 ES CA 证书')
+    protocols = {'http': proxy, 'https': proxy} if proxy else None
+    if config_value(es, 'proxy_disable', 4) == 'true':
+        protocols = {}
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=tls), ProxyHandler(protocols))
+
+    headers = {'Content-Type': 'application/json'}
+    api_key = config_value(es, 'api_key', 4)
+    username = config_value(es, 'username', 4)
+    if api_key:
+        headers['Authorization'] = 'ApiKey ' + base64.b64encode(api_key.encode()).decode()
+    elif username:
+        password = config_value(es, 'password', 4)
+        headers['Authorization'] = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
+
+    for host in hosts[:3]:
+        endpoint = scalar(host)
+        if '://' not in endpoint:
+            protocol = config_value(es, 'protocol', 4) or 'http'
+            endpoint = f'{protocol}://{endpoint}'
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
+            continue
+        port = parsed.port or 9200
+        hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+        prefix = (parsed.path.rstrip('/') or config_value(es, 'path', 4).rstrip('/')).strip('/')
+        endpoint = f'{parsed.scheme}://{hostname}:{port}'
+        if prefix:
+            endpoint += '/' + prefix
+        yield opener, headers, endpoint
+
+
+def primary_allocation(connection, index, shard):
+    return es_request(connection, '/_cluster/allocation/explain?filter_path=current_state,'
+                      'can_allocate,allocate_explanation,unassigned_info.reason,unassigned_info.details,'
+                      'node_allocation_decisions.node_name,node_allocation_decisions.deciders,'
+                      'node_allocation_decisions.store.store_exception',
+                      {'index': index, 'shard': shard, 'primary': True})
+
+
+def shard_corruption(allocation):
+    details = allocation.get('unassigned_info', {}).get('details')
+    errors = [node.get('store', {}).get('store_exception') for node in allocation.get('node_allocation_decisions', [])]
+    return SHARD_CORRUPTION.search(json.dumps([details, errors]))
+
+
+def write_index_health(connection, index):
+    result, error = es_request(connection, f'/_cluster/health/{quote(index, safe="")}?level=indices&timeout=3s'
+                               '&filter_path=timed_out,indices.*.status,indices.*.unassigned_primary_shards')
+    if error is not None or result.get('timed_out'):
+        return None
+    return result.get('indices', {}).get(index)
+
+
+def batch_repair(config, allow_rollover):
+    section('ES 数据流批量检查')
+    print(f'  扫描范围 {MONITOR_DATA_STREAMS}')
+    es = config_block(config_block(config, 'output'), 'elasticsearch', 2)
+    path = f'/_data_stream/{MONITOR_DATA_STREAMS}?filter_path=data_streams.name,data_streams.indices.index_name'
+    error = '没有可查询的 ES 地址'
+    for connection in es_connections(es):
+        data, error = es_request(connection, path, timeout=15)
+        if error is None:
+            break
+    if error is not None or 'data_streams' not in data:
+        status_line('异常', f'无法列出监控数据流（{error or "响应缺少数据流列表"}）。请核对 ES 地址和数据流读取权限。')
+        return 1
+
+    print(f'  Elasticsearch {connection[2]}')
+    streams = {item['name']: item['indices'][-1]['index_name'] for item in data['data_streams'] if item.get('indices')}
+    if not streams:
+        status_line('待确认', '当前凭据可见范围内没有匹配的数据流。')
+        return 0
+
+    health, error = es_request(connection, f'/_cluster/health/{MONITOR_DATA_STREAMS}?level=indices&timeout=5s'
+                               '&ignore_unavailable=true&allow_no_indices=true&expand_wildcards=open,hidden'
+                               '&filter_path=timed_out,indices.*.status', timeout=15)
+    if error is not None or health.get('timed_out') or 'indices' not in health:
+        status_line('异常', '无法完整读取索引健康状态。请核对 ES 集群状态和监控权限。')
+        return 1
+
+    states = health['indices']
+    candidates = {}
+    unresolved = 0
+    for name, index in sorted(streams.items()):
+        state = states.get(index, {}).get('status')
+        if state in ('green', 'yellow'):
+            continue
+        if state != 'red':
+            status_line('待确认', f'{name} 的当前写入索引 {index} 未返回健康状态。')
+            unresolved += 1
+            continue
+        rows, error = es_request(connection, f'/_cat/shards/{quote(index, safe="")}'
+                                 '?format=json&h=shard,prirep,state', timeout=8, response_type=list)
+        if error is not None:
+            status_line('待确认', f'{name} 的当前写入索引 {index} 为 red，无法读取分片。')
+            unresolved += 1
+            continue
+        primaries = [int(row['shard']) for row in rows if row.get('prirep') == 'p' and row.get('state') == 'UNASSIGNED']
+        for shard in primaries:
+            allocation, error = primary_allocation(connection, index, shard)
+            if error is None and allocation.get('current_state') == 'unassigned' and (
+                allocation.get('can_allocate') == 'no_valid_shard_copy' or shard_corruption(allocation)
+            ):
+                candidates[name] = (index, shard)
+                status_line('异常', f'{name} 的当前写入索引 {index}，主分片 {shard} 损坏或没有有效副本。')
+                break
+        if name not in candidates:
+            status_line('待确认', f'{name} 的当前写入索引为 red，检查分片分配原因。')
+            unresolved += 1
+
+    section('批量检查结论')
+    print(f'  已检查 {len(streams)} 个数据流，可切换写入 {len(candidates)} 个，待核对 {unresolved} 个。')
+    if not candidates:
+        return 0
+    if not allow_rollover or not sys.stdin.isatty():
+        print('  如需集中切换以上数据流，在终端重新运行 --batch-repair --apply。')
+        return 0
+    print('  确认后逐个 rollover，保留历史索引。')
+    try:
+        confirmed = input('确认切换上面列出的数据流？[y/N] ').strip().lower() in ('y', 'yes')
+    except EOFError:
+        confirmed = False
+    if not confirmed:
+        print('  已跳过写入切换。')
+        return 0
+
+    verified = 0
+    for name, (old, shard) in candidates.items():
+        stream_path = f'/_data_stream/{quote(name, safe="")}?filter_path=data_streams.name,data_streams.indices.index_name'
+        latest, error = es_request(connection, stream_path)
+        backing = next((stream['indices'] for stream in (latest or {}).get('data_streams', [])
+                        if stream['name'] == name), [])
+        if error is not None or not backing or backing[-1]['index_name'] != old:
+            status_line('待确认', f'{name} 已切换或无法重新读取，跳过。')
+            continue
+        info = write_index_health(connection, old)
+        if not info or info.get('status') != 'red':
+            status_line('待确认', f'{name} 的当前写入索引不再确认为 red，跳过。')
+            continue
+        allocation, error = primary_allocation(connection, old, shard)
+        if error is not None or allocation.get('current_state') != 'unassigned' or not (
+            allocation.get('can_allocate') == 'no_valid_shard_copy' or shard_corruption(allocation)
+        ):
+            status_line('待确认', f'{name} 的主分片状态已变化或无法复核，跳过。')
+            continue
+        rollover, error = es_request(connection, f'/{quote(name, safe="")}/_rollover?wait_for_active_shards=1&timeout=30s',
+                                     method='POST', timeout=45)
+        if error is None and rollover.get('rolled_over') and rollover.get('shards_acknowledged'):
+            status_line('正常', f'{name} 已切换至 {rollover.get("new_index")}，主分片已就绪。')
+            verified += 1
+        else:
+            detail = f'HTTP {error}' if isinstance(error, int) else error or '新分片未确认就绪'
+            status_line('待确认', f'{name} 的切换结果待核对（{detail}）。先查 {stream_path} 再决定是否重试。')
+    print(f'\n  已确认切换且主分片就绪 {verified} / {len(candidates)} 个。复查对应主机采样是否入库。')
+    return 0 if verified == len(candidates) and not unresolved else 1
+
+
 def query_status(config, path, event):
     write_target = None
     host = event.get('host')
@@ -408,36 +581,11 @@ def query_status(config, path, event):
     target = route.replace('%{+yyyy.MM}', '*')
     if not re.fullmatch(r'[a-z0-9._*-]+', target):
         return 'unknown', 'ES 路由使用了动态字段，无法推导查询目标', write_target
-    current_month = datetime.now(timezone.utc).strftime('%Y.%m')
-    write_index = route.replace('%{+yyyy.MM}', current_month)
-
-    hosts = re.findall(r'^    - ([^\n]+)$', config_block(es, 'hosts', 4), re.MULTILINE)
-    if not hosts:
-        return 'unknown', '导出配置中未找到 ES 地址', write_target
-    ssl_config = config_block(es, 'ssl', 4)
-    proxy = config_value(es, 'proxy_url', 4)
-    authorities = re.findall(r'^      - ([^\n]+)$', config_block(ssl_config, 'certificate_authorities', 6), re.M)
-    if config_value(ssl_config, 'certificate', 6) or config_value(ssl_config, 'certificate_authorities', 6):
-        return 'unknown', 'Filebeat 使用自定义 TLS 证书配置，无法自动复用查询连接', write_target
-    tls = ssl.create_default_context()
+    write_index = route.replace('%{+yyyy.MM}', datetime.now(timezone.utc).strftime('%Y.%m'))
     try:
-        for certificate in authorities:
-            tls.load_verify_locations(cafile=scalar(certificate))
-    except (OSError, ValueError):
-        return 'unknown', '无法加载 Filebeat 配置的 ES CA 证书', write_target
-    protocols = {'http': proxy, 'https': proxy} if proxy else None
-    if config_value(es, 'proxy_disable', 4) == 'true':
-        protocols = {}
-    opener = build_opener(NoRedirect(), HTTPSHandler(context=tls), ProxyHandler(protocols))
-
-    headers = {'Content-Type': 'application/json'}
-    api_key = config_value(es, 'api_key', 4)
-    username = config_value(es, 'username', 4)
-    if api_key:
-        headers['Authorization'] = 'ApiKey ' + base64.b64encode(api_key.encode()).decode()
-    elif username:
-        password = config_value(es, 'password', 4)
-        headers['Authorization'] = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
+        connections = list(es_connections(es))
+    except ValueError as error:
+        return 'unknown', str(error), write_target
 
     query = {
         'size': 1,
@@ -450,21 +598,7 @@ def query_status(config, path, event):
         },
     }
     status = '没有可查询的 ES 地址'
-    for host in hosts[:3]:
-        endpoint = scalar(host)
-        if '://' not in endpoint:
-            protocol = config_value(es, 'protocol', 4) or 'http'
-            endpoint = f'{protocol}://{endpoint}'
-        parsed = urlsplit(endpoint)
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
-            continue
-        port = parsed.port or 9200
-        hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
-        prefix = (parsed.path.rstrip('/') or config_value(es, 'path', 4).rstrip('/')).strip('/')
-        endpoint = f'{parsed.scheme}://{hostname}:{port}'
-        if prefix:
-            endpoint += '/' + prefix
-        connection = (opener, headers, endpoint)
+    for connection in connections:
         if not write_target and re.fullmatch(r'[a-z0-9._-]+', write_index):
             write_target = (connection, write_index)
         path = '/' + quote(target, safe='*') + '/_search?allow_partial_search_results=false'
@@ -625,11 +759,7 @@ def report_unavailable_shards(connection, summaries, repair_steps=None):
     findings = []
     for index, shard in sorted(references):
         print(f'  批量写入失败涉及索引 {index}，分片 {shard}')
-        result, error = es_request(connection, '/_cluster/allocation/explain?filter_path=current_state,'
-                                   'can_allocate,allocate_explanation,unassigned_info.reason,unassigned_info.details,'
-                                   'node_allocation_decisions.node_name,node_allocation_decisions.deciders,'
-                                   'node_allocation_decisions.store.store_exception',
-                                   {'index': index, 'shard': int(shard), 'primary': True})
+        result, error = primary_allocation(connection, index, int(shard))
         if error is not None:
             detail = f'HTTP {error}' if isinstance(error, int) else error
             status_line('待确认', f'无法读取主分片分配详情，{detail}。')
@@ -644,8 +774,7 @@ def report_unavailable_shards(connection, summaries, repair_steps=None):
         if result.get('allocate_explanation'):
             print_output(result['allocate_explanation'][:500])
         nodes = result.get('node_allocation_decisions', [])
-        errors = [node.get('store', {}).get('store_exception') for node in nodes]
-        corruption = SHARD_CORRUPTION.search(json.dumps([unassigned.get('details'), errors]))
+        corruption = shard_corruption(result)
         label = f'{index} 分片 {shard}'
         if corruption:
             status_line('异常', f'ES 返回了存储损坏异常 {corruption[0]}。')
@@ -955,21 +1084,13 @@ def main():
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
     parser.add_argument('--es-check', action='store_true', help='强制执行 ES 写入端只读检查')
     parser.add_argument('--debug-capture', action='store_true', help='询问是否临时采集 Filebeat Elasticsearch 调试日志')
+    parser.add_argument('--batch-repair', action='store_true', help='集中检查当前 ES 集群中的监控数据流')
+    parser.add_argument('--apply', action='store_true', help='与 --batch-repair 同用，确认后切换写入索引')
     args = parser.parse_args()
+    if args.apply and not args.batch_repair:
+        parser.error('--apply 需要和 --batch-repair 一起使用')
     if os.geteuid() != 0:
         parser.error('请以 root 运行，以便读取 Filebeat 进程和 registry')
-
-    candidates = {path for directory in DATA_DIRS for path in directory.glob(STATUS_PATTERN) if path.is_file()}
-    if args.file:
-        candidates = {args.file}
-    try:
-        files = [(path.absolute(), path.stat()) for path in candidates]
-    except OSError as error:
-        parser.error(str(error))
-    if any(not S_ISREG(info.st_mode) for _, info in files):
-        parser.error('--file 必须指向普通文件')
-    files.sort(key=lambda item: item[1].st_mtime, reverse=True)
-    files = files[:4]
 
     process, paths = filebeat_process()
     config_dir = Path(paths.get('--path.config', '/etc/filebeat'))
@@ -982,6 +1103,28 @@ def main():
     ]
     if '--path.home' in paths:
         beat_options.extend(['--path.home', paths['--path.home']])
+    if args.batch_repair:
+        status, exported = run(['filebeat', 'export', 'config', *beat_options])
+        if status:
+            status_line('异常', '无法读取 Filebeat 的 ES 输出配置。')
+            return 1
+        try:
+            return batch_repair(exported, args.apply)
+        except (ValueError, OSError) as error:
+            status_line('异常', str(error))
+            return 1
+
+    candidates = {path for directory in DATA_DIRS for path in directory.glob(STATUS_PATTERN) if path.is_file()}
+    if args.file:
+        candidates = {args.file}
+    try:
+        files = [(path.absolute(), path.stat()) for path in candidates]
+    except OSError as error:
+        parser.error(str(error))
+    if any(not S_ISREG(info.st_mode) for _, info in files):
+        parser.error('--file 必须指向普通文件')
+    files.sort(key=lambda item: item[1].st_mtime, reverse=True)
+    files = files[:4]
 
     section('主机到云监控链路检测')
     print('依次检查定时采集、本地状态文件、Filebeat、ES 连接与入库、近期发送异常。')
@@ -1180,4 +1323,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

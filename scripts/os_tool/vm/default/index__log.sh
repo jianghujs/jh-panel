@@ -26,6 +26,7 @@ show_menu() {
     echo "1. 诊断Filebeat到ES写入链路（自动开启debug、触发测试写入并汇总常见问题）"
     echo "2. 修复Filebeat写入ES的mapping字段类型冲突（更新模板、rollover、可选清理registry）"
     echo "3. 检测主机到云监控链路（检查采集和 ES 入库，可确认后临时开启 Filebeat 调试）"
+    echo "4. 批量检查并修复监控数据流（确认后切换损坏的写入索引）"
     echo "========================================================"
 }
 
@@ -46,5 +47,8 @@ case $choice in
     ;;
 3)
     download_and_run_py log__diagnose_cloud_monitor.py
+    ;;
+4)
+    download_and_run_py log__diagnose_cloud_monitor.py --batch-repair --apply
     ;;
 esac

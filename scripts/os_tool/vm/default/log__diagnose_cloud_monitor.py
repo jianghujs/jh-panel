@@ -524,7 +524,39 @@ def bulk_item_summary(message):
     return '，'.join(summary)
 
 
-def report_unavailable_shards(connection, summaries):
+def shard_repair_steps(connection, index):
+    # Resolve the owner from ES metadata instead of guessing from the .ds- name.
+    resolved, error = es_request(connection, f'/_resolve/index/{quote(index, safe="")}'
+                                 '?expand_wildcards=all&filter_path=indices.name,indices.data_stream')
+    owner = next((item.get('data_stream') for item in (resolved or {}).get('indices', [])
+                  if item.get('name') == index), None)
+    if error is not None or not isinstance(owner, str) or not re.fullmatch(r'[a-z0-9._-]{1,255}', owner):
+        return [f'定位 {index} 所属的数据流或写入别名。确认写入目标后，再决定如何切换。']
+
+    stream_path = f'/_data_stream/{quote(owner, safe="")}'
+    result, error = es_request(connection, stream_path + '?filter_path=data_streams.name,data_streams.indices.index_name')
+    backing = next((item.get('indices', []) for item in (result or {}).get('data_streams', [])
+                    if item.get('name') == owner), [])
+    if error is not None or not any(item.get('index_name') == index for item in backing):
+        return [f'在 Kibana Dev Tools 核对 {index} 是否属于 {owner}，以及它是否为当前写入索引。\n'
+                f'GET {stream_path}']
+
+    current = backing[-1]['index_name']
+    if current != index:
+        return [f'{index} 已是 {owner} 的历史索引，当前写入索引为 {current}。'
+                '检查该写入索引的分片状态与最新采样入库情况。']
+
+    return [
+        f'在 Kibana Dev Tools 复查 {owner} 的最后一个后备索引仍为 {index}。\n'
+        f'GET {stream_path}',
+        f'确认后，将 {owner} 的写入切换到新索引。旧索引继续保留。\n'
+        f'POST /{owner}/_rollover?wait_for_active_shards=1',
+        f'检查 rolled_over 和 shards_acknowledged 均为 true。若请求超时，先查数据流是否已切换。\n'
+        f'GET {stream_path}',
+    ]
+
+
+def report_unavailable_shards(connection, summaries, repair_steps=None):
     section('7. 批量失败涉及的 ES 分片（只读）')
     if connection is None:
         print('  无法从 Filebeat 配置确定 ES 查询地址。')
@@ -594,6 +626,8 @@ def report_unavailable_shards(connection, summaries):
             print('  主分片当前已启动。日志反映的是批量请求失败时的状态。')
             findings.append((f'{label} 写入时不可用，当前主分片已启动',
                              '复跑检测，确认 Filebeat 偏移推进，且新的采样已入库。'))
+        if repair_steps is not None and state == 'unassigned' and (corruption or allocation == 'no_valid_shard_copy'):
+            repair_steps.extend(shard_repair_steps(connection, index))
         for node in nodes[:5]:
             for decision in node.get('deciders', []):
                 if decision.get('decision') in ('NO', 'THROTTLE'):
@@ -837,7 +871,7 @@ def report_progress(process, registry, sample, identity, position, committed):
         status_line('待确认', f'{PROGRESS_INTERVAL} 秒内 registry 偏移未推进。')
 
 
-def report_conclusion(host_id, target, evidence, status, conclusions, actions):
+def report_conclusion(host_id, target, evidence, status, conclusions, actions, repair_steps):
     banner = f'══════ 链路检测完成 · {status} ══════'
     print(f'\n{style(banner, status)}')
     section('基本信息')
@@ -854,6 +888,14 @@ def report_conclusion(host_id, target, evidence, status, conclusions, actions):
         if separator:
             print(f'    {message}')
         print()
+    if repair_steps:
+        section('修复指引（手动执行）')
+        for number, step in enumerate(dict.fromkeys(repair_steps), 1):
+            description, _, command = step.partition('\n')
+            print(f'  {style(f"{number}.", "heading")} {description}')
+            if command:
+                print(f'     {style(command, "heading")}')
+            print()
     if actions:
         print(style('── 后续操作指引 ──', 'heading'))
         print()
@@ -1007,8 +1049,14 @@ def main():
         bulk_items = sorted(set(bulk_items + capture_bulk_errors(log_dir)))
     shard_errors = [item for item in bulk_items if '类型 unavailable_shards_exception' in item]
     shard_findings = []
+    repair_steps = []
     if shard_errors:
-        shard_findings = report_unavailable_shards(write_target[0] if write_target else None, shard_errors)
+        shard_findings = report_unavailable_shards(write_target[0] if write_target else None, shard_errors, repair_steps)
+    if repair_steps:
+        repair_steps.extend([
+            '重跑菜单第 3 项，确认 registry 偏移推进，并核对最新主机采样是否进入 ES。',
+            '历史日志单独处理。优先找可用快照或健康副本，确认恢复范围后再决定是否清理旧索引。',
+        ])
 
     problems = []
     if cron_failed or local_problem:
@@ -1076,7 +1124,7 @@ def main():
         actions = []
     host = event.get('host') if event else None
     host_id = host.get('host_id') if isinstance(host, dict) else None
-    report_conclusion(host_id or '未知', write_target, evidence, status, conclusions, actions)
+    report_conclusion(host_id or '未知', write_target, evidence, status, conclusions, actions, repair_steps)
 
 
 if __name__ == '__main__':

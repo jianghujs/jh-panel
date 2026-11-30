@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from glob import glob
 import json
@@ -13,7 +13,7 @@ import re
 import ssl
 from stat import S_ISREG
 import subprocess
-from time import time
+from time import sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
@@ -26,6 +26,13 @@ DATA_DIRS = (
 )
 CRON_FILE = Path('/etc/cron.d/jh-monitor-report-collector')
 MAX_SAMPLE_AGE = 15 * 60
+PROGRESS_INTERVAL = 8
+SEND_ERRORS = re.compile(
+    r'failed to connect|failed to publish|cannot index|failed to index|error publishing|'
+    r'dropping event|bulk.+(?:fail|reject|error)|mapper_parsing_exception|'
+    r'document_parsing_exception|cluster_block_exception|es_rejected_execution_exception|'
+    r'security_exception|pipeline.+(?:not exist|not found)', re.I,
+)
 
 
 def report_cron():
@@ -72,7 +79,7 @@ def filebeat_process():
     paths = {}
     for index, argument in enumerate(arguments[:-1]):
         name, equals, value = argument.partition('=')
-        if name in ('-c', '--c', '--path.config', '--path.data', '--path.home'):
+        if name in ('-c', '--c', '--path.config', '--path.data', '--path.home', '--path.logs'):
             paths['-c' if name == '--c' else name] = value if equals else arguments[index + 1]
     return process, paths
 
@@ -233,6 +240,11 @@ def query_status(config, path, event):
     add_time = event.get('add_time')
     if not isinstance(host_id, str) or not host_id or not isinstance(add_time, str) or not add_time:
         return 'unknown', '本地记录缺少 host.host_id 或 add_time'
+    try:
+        sample_time = datetime.strptime(add_time, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return 'unknown', '本地记录的 add_time 格式无法识别'
+    recent_cutoff = (sample_time - timedelta(seconds=MAX_SAMPLE_AGE)).strftime('%Y-%m-%d %H:%M:%S')
 
     es = config_block(config_block(config, 'output'), 'elasticsearch', 2)
     routes = config_block(es, 'indices', 4)
@@ -281,7 +293,10 @@ def query_status(config, path, event):
         'sort': [{'@timestamp': {'order': 'desc', 'unmapped_type': 'date'}}],
         '_source': ['add_time'],
         'query': {'term': {'host.host_id': host_id}},
-        'aggs': {'local_sample': {'filter': {'term': {'add_time': add_time}}}},
+        'aggs': {
+            'local_sample': {'filter': {'term': {'add_time': add_time}}},
+            'recent_samples': {'filter': {'range': {'add_time': {'gte': recent_cutoff, 'lte': add_time}}}},
+        },
     }
     status = '没有可查询的 ES 地址'
     for host in hosts[:3]:
@@ -315,6 +330,7 @@ def query_status(config, path, event):
         try:
             hits = result['hits']['hits']
             confirmed = result['aggregations']['local_sample']['doc_count'] > 0
+            recent_count = result['aggregations']['recent_samples']['doc_count']
         except (TypeError, KeyError):
             return 'unknown', 'ES 查询响应缺少入库校验结果'
         latest = hits[0].get('_source', {}).get('add_time') if hits else None
@@ -323,44 +339,103 @@ def query_status(config, path, event):
             print(f'  ES 最近入库记录的采集时间 {latest}')
         if confirmed:
             return 'confirmed', f'已在 ES 核对到本地采样 {add_time}'
+        if recent_count == 0:
+            return 'delayed', f'目标数据流未查到该主机 {recent_cutoff} 至 {add_time} 的采样'
         return 'pending', f'目标数据流暂未查到本地采样 {add_time}'
     return 'unknown', status
 
 
-def report_recent_errors():
-    print('\n5. 最近 30 分钟的 Filebeat 发送异常（最多 3 种）', flush=True)
-    status, output = run([
+def report_recent_errors(log_dir):
+    print('\n5. 近期 Filebeat 发送、拒绝和队列日志', flush=True)
+    _, output = run([
         'journalctl', '-u', 'filebeat', '--since', '30 minutes ago', '--no-pager', '-o', 'json',
-        '-r', '-n', '20', '-g', 'Failed to connect|Failed to publish|Cannot index|Error publishing',
+        '-r', '-n', '120', '-g', '(?i)' + SEND_ERRORS.pattern + '|non-zero metrics',
     ])
-    if status or not output:
-        print('  未取得匹配的日志')
-        return False
-    messages = set()
+    recent = []
     for line in output.splitlines():
         try:
             entry = json.loads(line)
             message = entry.get('MESSAGE', '')
-            timestamp = datetime.fromtimestamp(int(entry['__REALTIME_TIMESTAMP']) / 1e6)
-        except (ValueError, KeyError, TypeError):
+            timestamp = int(entry['__REALTIME_TIMESTAMP']) / 1e6
+            payload = json.loads(message) if isinstance(message, str) and message.startswith('{') else {'message': message}
+            recent.append((timestamp, 'journal', payload))
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
-        if not isinstance(message, str):
+
+    cutoff = time() - 30 * 60
+    try:
+        log_files = sorted(log_dir.glob('filebeat*.ndjson'), key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        log_files = []
+    for path in log_files[:3]:
+        status, content = run(['tail', '-n', '200', '--', str(path)])
+        if status:
             continue
-        if message.startswith('{'):
+        for line in content.splitlines():
             try:
-                message = json.loads(message).get('message', '')
-            except (ValueError, AttributeError):
+                payload = json.loads(line)
+                timestamp = datetime.fromisoformat(payload['@timestamp'].replace('Z', '+00:00')).timestamp()
+            except (ValueError, TypeError, KeyError):
                 continue
-        # Index rejection details can contain the original event body.
-        message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
-        if message and message not in messages:
-            print_output(f'{timestamp:%Y-%m-%d %H:%M:%S} {message}')
+            if timestamp >= cutoff:
+                recent.append((timestamp, path.name, payload))
+
+    messages = set()
+    metrics_found = False
+    master_missing = False
+    for timestamp, source, payload in sorted(recent, key=lambda item: item[0], reverse=True):
+        if not isinstance(payload, dict):
+            continue
+        when = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+        message = payload.get('message')
+        if isinstance(message, str) and SEND_ERRORS.search(message):
+            master_missing |= 'master_not_discovered_exception' in message
+            # Index rejection details can contain the original event body.
+            message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
+            if message not in messages and len(messages) < 3:
+                print_output(f'{when} [{source}] {message}')
             messages.add(message)
-        if len(messages) == 3:
-            break
+        if not metrics_found and isinstance(payload.get('monitoring'), dict):
+            metrics = payload['monitoring'].get('metrics', {}).get('libbeat', {})
+            events = metrics.get('output', {}).get('events', {})
+            pipeline = metrics.get('pipeline', {})
+            active = pipeline.get('events', {}).get('active')
+            queue = pipeline.get('queue', {}).get('filled', {}).get('pct')
+            if events or active is not None or queue is not None:
+                print(f'  {when} 全部输入的最近一次指标，已确认 {events.get("acked", 0)}，'
+                      f'失败 {events.get("failed", 0)}，丢弃 {events.get("dropped", 0)}')
+                if active is not None or queue is not None:
+                    queue_text = f'{queue:.0%}' if isinstance(queue, (int, float)) else '未知'
+                    print(f'  管道活动事件 {active if active is not None else "未知"}，队列填充 {queue_text}')
+                metrics_found = True
     if not messages:
-        print('  未取得可解析的异常日志')
-    return any('master_not_discovered_exception' in message for message in messages)
+        print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
+    if not metrics_found:
+        print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
+    return master_missing
+
+
+def report_progress(process, registry, sample, identity, position, committed):
+    print(f'  {PROGRESS_INTERVAL} 秒后复查同一个文件的读取位置和 registry 偏移', flush=True)
+    sleep(PROGRESS_INTERVAL)
+    try:
+        current = sample.stat()
+        if (current.st_dev, current.st_ino) != identity:
+            print('  样本文件已更换，跳过偏移比较')
+            return
+        entry = open_status_files(process, {sample}).get(identity)
+        new_position = entry[1] if entry else None
+        new_committed = registry_offsets(registry).get((str(sample), identity))
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f'  无法复查偏移，{error}')
+        return
+    position_text = f'{position} → {new_position}' if position is not None and new_position is not None else '无法连续观测'
+    offset_text = f'{committed if committed is not None else "无记录"} → {new_committed if new_committed is not None else "无记录"}'
+    print(f'  读取位置 {position_text} 字节，registry 偏移 {offset_text}')
+    if new_committed is not None and (committed is None or new_committed > committed):
+        print('  registry 偏移有推进，复查 ES 样本是否开始写入。')
+    elif committed == new_committed:
+        print(f'  {PROGRESS_INTERVAL} 秒内 registry 偏移未推进。')
 
 
 def main():
@@ -466,6 +541,8 @@ def main():
         ], timeout=12)
         print('  输出连接测试通过' if output_status == 0 else '  输出连接测试失败')
         print_output('\n'.join(line for line in output.splitlines() if '"log.logger":"add_cloud_metadata"' not in line))
+        if output_status == 0:
+            print('  此检查只验证连接和握手，实际写入以下方入库核对为准。')
     ingest, evidence = 'unknown', '缺少可查询的采样或 Filebeat 输出配置'
     if exported and event is not None:
         try:
@@ -473,7 +550,16 @@ def main():
         except (ValueError, OSError):
             evidence = '无法复用 Filebeat 的 ES 输出配置完成入库查询'
     print(f'  入库核对：{evidence}')
-    master_missing = report_recent_errors()
+    if ingest in ('pending', 'delayed'):
+        identity = (sample_stat.st_dev, sample_stat.st_ino)
+        committed = offsets.get((str(sample), identity)) if offsets is not None else None
+        entry = opened.get(identity)
+        if ingest == 'delayed' and output_status == 0 and process and offsets is not None and (entry or committed is not None):
+            position = entry[1] if entry else None
+            report_progress(process, registry, sample, identity, position, committed)
+
+    log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
+    master_missing = report_recent_errors(log_dir)
 
     print('\n-----------------------')
     print('分析结果')
@@ -490,6 +576,14 @@ def main():
         else:
             problems.append(('Filebeat → ES', '输出连接或 ES 握手失败',
                              '先处理输出测试和发送日志中的错误，再复查积压是否消化。'))
+    elif ingest == 'delayed':
+        if committed is not None and committed >= sample_stat.st_size:
+            next_step = 'registry 已到文件末尾。检查文档拒绝、丢弃和是否写到了其他索引。'
+        elif entry or committed is not None:
+            next_step = 'Filebeat 已打开文件或已登记偏移。结合偏移复查和队列指标检查积压，以及 ES 写入拒绝。'
+        else:
+            next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
+        problems.append(('主机状态入库', evidence, next_step))
 
     if problems:
         for stage, problem, next_step in problems:
@@ -497,8 +591,6 @@ def main():
     elif ingest == 'confirmed':
         print(f'  [正常] {evidence}，本地采集到 ES 入库链路已验证。')
     elif ingest == 'pending':
-        identity = (sample_stat.st_dev, sample_stat.st_ino)
-        committed = offsets.get((str(sample), identity)) if offsets is not None else None
         if committed is not None and committed >= sample_stat.st_size:
             print('  [待确认] registry 已到达文件末尾，ES 尚未查到本次采样。检查发送错误和索引路由。')
         elif identity in opened or committed is not None:

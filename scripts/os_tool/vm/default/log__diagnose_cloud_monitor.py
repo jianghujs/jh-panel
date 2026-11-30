@@ -57,6 +57,11 @@ def status_line(status, message):
     print(f'  {style(f"[{status}]", status)} {message}')
 
 
+def shard_health_label(status):
+    kind = {'green': '正常', 'yellow': '待确认', 'red': '异常'}.get(status)
+    return style(status, kind) if kind else status
+
+
 def report_cron():
     status, _ = run(['systemctl', 'is-active', '--quiet', 'cron.service'])
     try:
@@ -827,28 +832,34 @@ def report_progress(process, registry, sample, identity, position, committed):
     offset_text = f'{committed if committed is not None else "无记录"} → {new_committed if new_committed is not None else "无记录"}'
     print(f'  读取位置 {position_text} 字节，registry 偏移 {offset_text}')
     if new_committed is not None and (committed is None or new_committed > committed):
-        print('  registry 偏移有推进，复查 ES 样本是否开始写入。')
+        status_line('正常', 'registry 偏移有推进，复查 ES 样本是否开始写入。')
     elif committed == new_committed:
-        print(f'  {PROGRESS_INTERVAL} 秒内 registry 偏移未推进。')
+        status_line('待确认', f'{PROGRESS_INTERVAL} 秒内 registry 偏移未推进。')
 
 
 def report_conclusion(host_id, target, evidence, status, conclusions, actions):
-    print('\n==========================链路检测完成==========================')
-    print('------------------------------基本信息------------------------------')
+    banner = f'══════ 链路检测完成 · {status} ══════'
+    print(f'\n{style(banner, status)}')
+    section('基本信息')
     print(f'- 监控主机：{host_id}')
     if target:
         connection, index = target
         print(f'- Elasticsearch：{connection[2]}')
         print(f'- 主机状态写入目标：{index}')
     print(f'- 样本入库核对：{evidence}')
-    print('\n------------------------------问题结论------------------------------')
+    section('问题结论')
     for conclusion in conclusions:
-        print(f'- [{status}] {conclusion}')
+        label, separator, message = conclusion.partition('：')
+        print(f'  {style(f"[{status}]", status)} {style(label, status) if separator else label}')
+        if separator:
+            print(f'    {message}')
+        print()
     if actions:
-        print('\n----------------------------后续操作指引----------------------------')
+        print(style('── 后续操作指引 ──', 'heading'))
+        print()
         for number, action in enumerate(dict.fromkeys(actions), 1):
-            print(f'{number}. {action}')
-    print('====================================================================')
+            print(f'  {style(f"{number}.", "heading")} {action}')
+    print(f'\n{style("═" * 28, status)}')
 
 
 def main():
@@ -884,13 +895,11 @@ def main():
     if '--path.home' in paths:
         beat_options.extend(['--path.home', paths['--path.home']])
 
-    print('-----------------------')
-    print('主机到云监控链路检测')
+    section('主机到云监控链路检测')
     print('依次检查定时采集、本地状态文件、Filebeat、ES 连接与入库、近期发送异常。')
-    print('-----------------------')
-    print('\n1. 定时采集', flush=True)
+    section('1. 定时采集')
     cron_failed = report_cron()
-    print('\n2. 本地状态文件', flush=True)
+    section('2. 本地状态文件')
     event = None
     local_problem = ''
     if files:
@@ -902,18 +911,26 @@ def main():
             local_problem = '最新采样文件为空、不可读或最后一行 JSON 格式异常'
         elif args.file is None and age > MAX_SAMPLE_AGE:
             local_problem = '最近的采样文件超过 15 分钟未写入'
-        print(f'  [异常] {local_problem}' if local_problem else '  [正常] 文件最后一行可解析为 JSON 对象')
+        if local_problem:
+            status_line('异常', local_problem)
+        else:
+            status_line('正常', '文件最后一行可解析为 JSON 对象')
     else:
         local_problem = '默认目录未找到主机状态文件'
-        print(f'  [异常] {local_problem}，可用 --file 指定文件')
+        status_line('异常', f'{local_problem}，可用 --file 指定文件')
 
-    print('\n3. Filebeat 服务、输入和读取进度', flush=True)
-    print(f'  运行中，PID {process.name}' if process else '  未获取到 filebeat.service 的运行进程')
+    section('3. Filebeat 服务、输入和读取进度')
+    if process:
+        status_line('正常', f'Filebeat 运行中，PID {process.name}')
+    else:
+        status_line('异常', '未获取到 filebeat.service 的运行进程')
     print(f'  主配置 {config}')
     config_status, output = run(['filebeat', 'test', 'config', *beat_options])
-    print('  配置校验通过' if config_status == 0 else '  配置校验失败')
     if config_status:
+        status_line('异常', 'Filebeat 配置校验失败')
         print_output(output)
+    else:
+        status_line('正常', 'Filebeat 配置校验通过')
     exported = ''
     matched_input = ''
     if not config_status:
@@ -925,7 +942,10 @@ def main():
                     matched_input = input_reference(exported, sample, config, config_dir)
                 except ValueError:
                     pass
-                print(f'  样本路径匹配到 {matched_input}' if matched_input else '  未识别到匹配样本的输入路径')
+                if matched_input:
+                    status_line('正常', f'样本路径匹配到 {matched_input}')
+                else:
+                    status_line('待确认', '未识别到匹配样本的输入路径')
         else:
             print('  无法读取 Filebeat 导出的有效配置')
 
@@ -947,14 +967,17 @@ def main():
         if identity not in selected:
             print(f'  Filebeat 还打开了 {path}，读取位置 {position} / {size} 字节')
 
-    print('\n4. Elasticsearch 输出连接和实际入库', flush=True)
+    section('4. Elasticsearch 输出连接和实际入库')
     output_status = None
     if not config_status:
         output_status, output = run([
             'filebeat', 'test', 'output', *beat_options,
             '-E', 'output.elasticsearch.timeout=8s',
         ], timeout=12)
-        print('  输出连接测试通过' if output_status == 0 else '  输出连接测试失败')
+        if output_status == 0:
+            status_line('正常', 'ES 输出连接测试通过')
+        else:
+            status_line('异常', 'ES 输出连接测试失败')
         print_output('\n'.join(line for line in output.splitlines() if '"log.logger":"add_cloud_metadata"' not in line))
         if output_status == 0:
             print('  此检查只验证连接和握手，实际写入以下方入库核对为准。')
@@ -965,7 +988,8 @@ def main():
             ingest, evidence, write_target = query_status(exported, sample, event)
         except (ValueError, OSError):
             evidence = '无法复用 Filebeat 的 ES 输出配置完成入库查询'
-    print(f'  入库核对：{evidence}')
+    print()
+    status_line({'confirmed': '正常', 'delayed': '异常'}.get(ingest, '待确认'), f'入库核对：{evidence}')
     if ingest in ('pending', 'delayed'):
         identity = (sample_stat.st_dev, sample_stat.st_ino)
         committed = offsets.get((str(sample), identity)) if offsets is not None else None

@@ -29,10 +29,11 @@ MAX_SAMPLE_AGE = 15 * 60
 PROGRESS_INTERVAL = 8
 SEND_ERRORS = re.compile(
     r'failed to connect|failed to publish|cannot index|failed to index|error publishing|'
-    r'dropping event|bulk.+(?:fail|reject|error)|mapper_parsing_exception|'
+    r'dropping event|bulk.+(?:fail|reject|error)|failed to perform any bulk|mapper_parsing_exception|'
     r'document_parsing_exception|cluster_block_exception|es_rejected_execution_exception|'
     r'security_exception|pipeline.+(?:not exist|not found)', re.I,
 )
+BULK_ITEM_ERROR = re.compile(r'Bulk item insert failed \(i=\d+, status=(\d{3})\):\s*(.*)', re.I | re.S)
 
 
 def report_cron():
@@ -464,6 +465,30 @@ def query_status(config, path, event):
     return 'unknown', status, write_target
 
 
+def bulk_item_summary(message):
+    match = BULK_ITEM_ERROR.search(message)
+    if match is None:
+        return None
+    status, raw_error = match.groups()
+    try:
+        error = json.loads(raw_error)
+    except ValueError:
+        error = {}
+
+    summary = [f'HTTP {status}']
+    if isinstance(error, dict):
+        # Reasons may include source document values. Keep only structured metadata.
+        for key, label in (('type', '类型'), ('index', '索引'), ('shard', '分片')):
+            value = str(error.get(key, ''))
+            if re.fullmatch(r'[a-zA-Z0-9_.-]{1,200}', value):
+                summary.append(f'{label} {value}')
+        caused_by = error.get('caused_by')
+        cause = caused_by.get('type', '') if isinstance(caused_by, dict) else ''
+        if isinstance(cause, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,100}', cause):
+            summary.append(f'底层类型 {cause}')
+    return '，'.join(summary)
+
+
 def report_recent_errors(log_dir):
     print('\n5. 近期 Filebeat 发送、拒绝和队列日志', flush=True)
     _, output = run([
@@ -500,6 +525,7 @@ def report_recent_errors(log_dir):
                 recent.append((timestamp, path.name, payload))
 
     messages = set()
+    bulk_items = set()
     metrics_found = False
     master_missing = False
     bulk_failed = False
@@ -509,6 +535,12 @@ def report_recent_errors(log_dir):
         when = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
         message = payload.get('message')
         if isinstance(message, str) and SEND_ERRORS.search(message):
+            summary = bulk_item_summary(message)
+            if summary:
+                if summary not in bulk_items and len(bulk_items) < 5:
+                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}')
+                    bulk_items.add(summary)
+                continue
             master_missing |= 'master_not_discovered_exception' in message
             bulk_failed |= 'temporary bulk send failure' in message.lower()
             # Index rejection details can contain the original event body.
@@ -529,11 +561,13 @@ def report_recent_errors(log_dir):
                     queue_text = f'{queue:.0%}' if isinstance(queue, (int, float)) else '未知'
                     print(f'  管道活动事件 {active if active is not None else "未知"}，队列填充 {queue_text}')
                 metrics_found = True
-    if not messages:
+    if not messages and not bulk_items:
         print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
+    if bulk_failed and not bulk_items:
+        print('  批量失败摘要缺少单条状态码。若需进一步定位，可临时开启 Filebeat elasticsearch 调试日志并重跑检测。')
     if not metrics_found:
         print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
-    return master_missing, bulk_failed
+    return master_missing, bulk_failed, sorted(bulk_items)
 
 
 def report_progress(process, registry, sample, identity, position, committed):
@@ -682,9 +716,9 @@ def main():
             report_progress(process, registry, sample, identity, position, committed)
 
     log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
-    master_missing, bulk_failed = report_recent_errors(log_dir)
+    master_missing, bulk_failed, bulk_items = report_recent_errors(log_dir)
     es_findings = []
-    if args.es_check or (output_status == 0 and (bulk_failed or ingest == 'delayed')):
+    if args.es_check or (output_status == 0 and (bulk_failed or bulk_items or ingest == 'delayed')):
         es_findings = report_es_write_checks(*(write_target or (None, None)))
 
     print('\n-----------------------')
@@ -712,9 +746,13 @@ def main():
         else:
             next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
         problems.append(('主机状态入库', evidence, next_step))
-    if bulk_failed and not output_status and not es_findings:
-        problems.append(('Filebeat 批量写入', '出现需要重试的批量写入失败',
-                         '按第 5 节的报错时间核对 ES 节点日志，确认失败请求的状态码和涉及的索引。'))
+    if (bulk_failed or bulk_items) and not output_status and not es_findings:
+        if bulk_items:
+            problems.append(('Filebeat 批量写入', '；'.join(bulk_items),
+                             '结合第 5 节的时间和索引核对 ES 日志。该批次可能混合多个 Filebeat 输入。'))
+        else:
+            problems.append(('Filebeat 批量写入', '出现需要重试的批量写入失败',
+                             '获取 Filebeat 的单条写入状态码和错误类型，再按对应时间核对 ES 日志。'))
 
     if problems:
         for stage, problem, next_step in problems:

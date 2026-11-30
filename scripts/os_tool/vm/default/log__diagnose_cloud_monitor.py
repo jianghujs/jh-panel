@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Check host status collection, Filebeat 8.x and Elasticsearch delivery."""
+
+import argparse
+import base64
+from datetime import datetime
+from fnmatch import fnmatchcase
+from glob import glob
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+from stat import S_ISREG
+import subprocess
+from time import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
+
+
+STATUS_PATTERN = 'host-*-system-status-*.json'
+DATA_DIRS = (
+    Path('/home/ansible_user/jh-monitor-data'),
+    Path('/home/ansible/jh-monitor-data'),
+)
+CRON_FILE = Path('/etc/cron.d/jh-monitor-report-collector')
+MAX_SAMPLE_AGE = 15 * 60
+
+
+def report_cron():
+    status, _ = run(['systemctl', 'is-active', '--quiet', 'cron.service'])
+    try:
+        entries = [line for line in CRON_FILE.read_text().splitlines()
+                   if not line.lstrip().startswith('#') and 'report_collector.py' in line]
+    except OSError:
+        entries = []
+    if entries and status == 0:
+        schedule = ' '.join(entries[0].split()[:5])
+        print(f'  [正常] cron 服务运行中，采集计划 {schedule}')
+    elif entries:
+        print('  [异常] 找到采集计划，cron.service 当前未运行')
+    else:
+        print(f'  [待确认] {CRON_FILE} 中未找到采集计划，可检查其他调度入口')
+    return bool(entries) and status != 0
+
+
+def run(command, timeout=10):
+    try:
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors='replace', timeout=timeout, check=False,
+        )
+        return result.returncode, result.stdout.strip()
+    except subprocess.TimeoutExpired:
+        return 124, '命令执行超时'
+    except OSError as error:
+        return 1, str(error)
+
+
+def filebeat_process():
+    _, pid = run(['systemctl', 'show', '-p', 'MainPID', '--value', 'filebeat'])
+    if not pid.isdecimal() or pid == '0':
+        return None, {}
+
+    process = Path('/proc') / pid
+    try:
+        arguments = (process / 'cmdline').read_bytes().decode(errors='replace').split(chr(0))
+    except OSError:
+        return None, {}
+
+    paths = {}
+    for index, argument in enumerate(arguments[:-1]):
+        name, equals, value = argument.partition('=')
+        if name in ('-c', '--c', '--path.config', '--path.data', '--path.home'):
+            paths['-c' if name == '--c' else name] = value if equals else arguments[index + 1]
+    return process, paths
+
+
+def open_status_files(process, selected):
+    if process is None:
+        return {}
+
+    files = {}
+    for fd in (process / 'fd').iterdir():
+        try:
+            path = fd.readlink()
+            if path not in selected and not fnmatchcase(path.name, STATUS_PATTERN):
+                continue
+            info = (process / 'fdinfo' / fd.name).read_text()
+            position = re.search(r'^pos:\s*(\d+)', info, re.MULTILINE)
+            stat = fd.stat()
+            if position:
+                files[(stat.st_dev, stat.st_ino)] = (path, int(position[1]), stat.st_size)
+        except FileNotFoundError:
+            continue
+    return files
+
+
+def registry_offsets(registry):
+    states = {}
+    active = registry / 'active.dat'
+    snapshot_name = Path(active.read_text().strip()).name if active.is_file() else ''
+    if snapshot_name:
+        snapshot = registry / snapshot_name
+        for state in json.loads(snapshot.read_text()):
+            states[state['_key']] = state
+
+    with (registry / 'log.json').open() as records:
+        for line in records:
+            # The running service may still be writing the last record.
+            if not line.endswith('\n'):
+                break
+            record = json.loads(line)
+            key = record.get('k')
+            if key is None:
+                continue
+            if record.get('v') is None:
+                states.pop(key, None)
+            else:
+                states[key] = record['v']
+
+    offsets = {}
+    for state in states.values():
+        identity = state.get('FileStateOS')
+        offset = state.get('offset')
+        if identity and isinstance(offset, int):
+            offsets[(state.get('source'), (identity['device'], identity['inode']))] = offset
+    return offsets
+
+
+def last_event(path):
+    code, line = run(['tail', '-n', '1', '--', str(path)])
+    try:
+        event = json.loads(line) if code == 0 else None
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def report_file(path, stat, event, opened, offsets):
+    modified = datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+    print(f'- {path}\n  大小 {stat.st_size} 字节，最近写入 {modified}')
+    if event is not None:
+        print(f"  最后一行 JSON 有效，采集时间 {event.get('add_time', '无 add_time 字段')}")
+    else:
+        print('  最后一行无法读取或不是 JSON 对象')
+
+    identity = (stat.st_dev, stat.st_ino)
+    entry = opened.get(identity)
+    if entry:
+        print(f'  Filebeat 已打开，当前文件读取位置 {entry[1]} / {entry[2]} 字节')
+    else:
+        print('  本次检查时 Filebeat 未打开该文件，读到 EOF 后也可能已关闭')
+
+    if offsets is None:
+        return
+    offset = offsets.get((str(path), identity))
+    if offset is None:
+        print('  registry 暂无该文件的持久化偏移')
+    elif offset <= stat.st_size:
+        print(f'  registry 已持久化 {offset} / {stat.st_size} 字节')
+    else:
+        print(f'  registry 偏移 {offset} 超过检查时的文件大小 {stat.st_size}，可复查文件是否被截断')
+
+
+def print_output(output):
+    for line in output.splitlines()[-12:]:
+        print('  ' + re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', line))
+
+
+def config_block(config, key, indent=0):
+    prefix = ' ' * indent
+    lines = config.splitlines()
+    for index, line in enumerate(lines):
+        if line.rstrip() != prefix + key + ':':
+            continue
+        block = []
+        for row in lines[index + 1:]:
+            if row.strip() and not row.startswith((prefix + ' ', prefix + '- ')):
+                break
+            block.append(row)
+        return '\n'.join(block)
+    return ''
+
+
+def scalar(value):
+    value = value.strip()
+    if value.startswith('"') and value.endswith('"'):
+        return json.loads(value)
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def config_value(config, key, indent=0):
+    match = re.search(r'^' + ' ' * indent + re.escape(key) + r':[ \t]*(.+)$', config, re.MULTILINE)
+    return scalar(match[1]) if match else ''
+
+
+def input_reference(config, path, main_config, config_dir):
+    filebeat = config_block(config, 'filebeat')
+    external = config_block(config_block(filebeat, 'config', 2), 'inputs', 4)
+    pattern = config_value(external, 'path', 6)
+    sources = [(str(main_config), config_block(filebeat, 'inputs', 2), 2)]
+    if pattern and config_value(external, 'enabled', 6) != 'false':
+        pattern = pattern.replace('${path.config}', str(config_dir))
+        for name in glob(str(config_dir / pattern)):
+            try:
+                sources.append((name, Path(name).read_text(), 0))
+            except OSError:
+                continue
+    for name, content, indent in sources:
+        for item in re.split(r'^' + ' ' * indent + r'- ', content, flags=re.M)[1:]:
+            if config_value(item, 'enabled', indent + 2) == 'false':
+                continue
+            paths = config_block(item, 'paths', indent + 2)
+            for pattern in re.findall(r'^\s*- +([^\n]+)$', paths, re.M):
+                candidate = scalar(pattern.split(' #', 1)[0])
+                if fnmatchcase(str(path), candidate):
+                    return name
+    return ''
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def query_status(config, path, event):
+    host = event.get('host')
+    host_id = host.get('host_id') if isinstance(host, dict) else None
+    add_time = event.get('add_time')
+    if not isinstance(host_id, str) or not host_id or not isinstance(add_time, str) or not add_time:
+        return 'unknown', '本地记录缺少 host.host_id 或 add_time'
+
+    es = config_block(config_block(config, 'output'), 'elasticsearch', 2)
+    routes = config_block(es, 'indices', 4)
+    log_index = '-'.join(path.name.split('-')[:4])
+    route = ''
+    for index, conditions in re.findall(r'^    - index: ([^\n]+)\n(.*?)(?=^    - index: |\Z)', routes, re.M | re.S):
+        if config_value(conditions, 'log_index', 10) == log_index:
+            route = scalar(index)
+            break
+    if not route:
+        return 'unknown', f'导出配置中未识别到 {log_index} 的 ES 路由'
+    target = route.replace('%{+yyyy.MM}', '*')
+    if not re.fullmatch(r'[a-z0-9._*-]+', target):
+        return 'unknown', 'ES 路由使用了动态字段，无法推导查询目标'
+
+    hosts = re.findall(r'^    - ([^\n]+)$', config_block(es, 'hosts', 4), re.MULTILINE)
+    if not hosts:
+        return 'unknown', '导出配置中未找到 ES 地址'
+    ssl_config = config_block(es, 'ssl', 4)
+    proxy = config_value(es, 'proxy_url', 4)
+    authorities = re.findall(r'^      - ([^\n]+)$', config_block(ssl_config, 'certificate_authorities', 6), re.M)
+    if config_value(ssl_config, 'certificate', 6) or config_value(ssl_config, 'certificate_authorities', 6):
+        return 'unknown', 'Filebeat 使用自定义 TLS 证书配置，无法自动复用查询连接'
+    tls = ssl.create_default_context()
+    try:
+        for certificate in authorities:
+            tls.load_verify_locations(cafile=scalar(certificate))
+    except (OSError, ValueError):
+        return 'unknown', '无法加载 Filebeat 配置的 ES CA 证书'
+    protocols = {'http': proxy, 'https': proxy} if proxy else None
+    if config_value(es, 'proxy_disable', 4) == 'true':
+        protocols = {}
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=tls), ProxyHandler(protocols))
+
+    headers = {'Content-Type': 'application/json'}
+    api_key = config_value(es, 'api_key', 4)
+    username = config_value(es, 'username', 4)
+    if api_key:
+        headers['Authorization'] = 'ApiKey ' + base64.b64encode(api_key.encode()).decode()
+    elif username:
+        password = config_value(es, 'password', 4)
+        headers['Authorization'] = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
+
+    query = {
+        'size': 1,
+        'sort': [{'@timestamp': {'order': 'desc', 'unmapped_type': 'date'}}],
+        '_source': ['add_time'],
+        'query': {'term': {'host.host_id': host_id}},
+        'aggs': {'local_sample': {'filter': {'term': {'add_time': add_time}}}},
+    }
+    status = '没有可查询的 ES 地址'
+    for host in hosts[:3]:
+        endpoint = scalar(host)
+        if '://' not in endpoint:
+            protocol = config_value(es, 'protocol', 4) or 'http'
+            endpoint = f'{protocol}://{endpoint}'
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username:
+            continue
+        port = parsed.port or 9200
+        hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+        prefix = (parsed.path.rstrip('/') or config_value(es, 'path', 4).rstrip('/')).strip('/')
+        endpoint = f'{parsed.scheme}://{hostname}:{port}'
+        if prefix:
+            endpoint += '/' + prefix
+        path = '/' + quote(target, safe='*') + '/_search?allow_partial_search_results=false'
+        request = Request(endpoint + path, data=json.dumps(query).encode(), headers=headers)
+        try:
+            with opener.open(request, timeout=4) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            status = f'ES 查询返回 HTTP {error.code}'
+            if error.code in (401, 403):
+                status += '，请检查 Filebeat 凭据的目标数据流读取权限'
+            error.close()
+            continue
+        except (OSError, URLError, ValueError):
+            status = 'ES 查询连接失败、超时或返回无法解析的响应'
+            continue
+        try:
+            hits = result['hits']['hits']
+            confirmed = result['aggregations']['local_sample']['doc_count'] > 0
+        except (TypeError, KeyError):
+            return 'unknown', 'ES 查询响应缺少入库校验结果'
+        latest = hits[0].get('_source', {}).get('add_time') if hits else None
+        print(f'  查询目标 {target}，主机 {host_id}')
+        if latest:
+            print(f'  ES 最近入库记录的采集时间 {latest}')
+        if confirmed:
+            return 'confirmed', f'已在 ES 核对到本地采样 {add_time}'
+        return 'pending', f'目标数据流暂未查到本地采样 {add_time}'
+    return 'unknown', status
+
+
+def report_recent_errors():
+    print('\n5. 最近 30 分钟的 Filebeat 发送异常（最多 3 种）', flush=True)
+    status, output = run([
+        'journalctl', '-u', 'filebeat', '--since', '30 minutes ago', '--no-pager', '-o', 'json',
+        '-r', '-n', '20', '-g', 'Failed to connect|Failed to publish|Cannot index|Error publishing',
+    ])
+    if status or not output:
+        print('  未取得匹配的日志')
+        return False
+    messages = set()
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+            message = entry.get('MESSAGE', '')
+            timestamp = datetime.fromtimestamp(int(entry['__REALTIME_TIMESTAMP']) / 1e6)
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not isinstance(message, str):
+            continue
+        if message.startswith('{'):
+            try:
+                message = json.loads(message).get('message', '')
+            except (ValueError, AttributeError):
+                continue
+        # Index rejection details can contain the original event body.
+        message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
+        if message and message not in messages:
+            print_output(f'{timestamp:%Y-%m-%d %H:%M:%S} {message}')
+            messages.add(message)
+        if len(messages) == 3:
+            break
+    if not messages:
+        print('  未取得可解析的异常日志')
+    return any('master_not_discovered_exception' in message for message in messages)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='主机到云监控链路检测')
+    parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('请以 root 运行，以便读取 Filebeat 进程和 registry')
+
+    candidates = {path for directory in DATA_DIRS for path in directory.glob(STATUS_PATTERN) if path.is_file()}
+    if args.file:
+        candidates = {args.file}
+    try:
+        files = [(path.absolute(), path.stat()) for path in candidates]
+    except OSError as error:
+        parser.error(str(error))
+    if any(not S_ISREG(info.st_mode) for _, info in files):
+        parser.error('--file 必须指向普通文件')
+    files.sort(key=lambda item: item[1].st_mtime, reverse=True)
+    files = files[:4]
+
+    process, paths = filebeat_process()
+    config_dir = Path(paths.get('--path.config', '/etc/filebeat'))
+    config = config_dir / paths.get('-c', 'filebeat.yml')
+    data_dir = Path(paths.get('--path.data', '/var/lib/filebeat'))
+    registry = data_dir / 'registry' / 'filebeat'
+    beat_options = [
+        '-c', str(config), '--path.config', str(config_dir), '--path.data', str(data_dir),
+        '-e', '-E', 'logging.level=critical',
+    ]
+    if '--path.home' in paths:
+        beat_options.extend(['--path.home', paths['--path.home']])
+
+    print('-----------------------')
+    print('主机到云监控链路检测')
+    print('依次检查定时采集、本地状态文件、Filebeat、ES 连接与入库、近期发送异常。')
+    print('-----------------------')
+    print('\n1. 定时采集', flush=True)
+    cron_failed = report_cron()
+    print('\n2. 本地状态文件', flush=True)
+    event = None
+    local_problem = ''
+    if files:
+        sample, sample_stat = files[0]
+        event = last_event(sample)
+        print(f'  核对样本 {sample}')
+        age = int(time() - sample_stat.st_mtime)
+        if event is None:
+            local_problem = '最新采样文件为空、不可读或最后一行 JSON 格式异常'
+        elif args.file is None and age > MAX_SAMPLE_AGE:
+            local_problem = '最近的采样文件超过 15 分钟未写入'
+        print(f'  [异常] {local_problem}' if local_problem else '  [正常] 文件最后一行可解析为 JSON 对象')
+    else:
+        local_problem = '默认目录未找到主机状态文件'
+        print(f'  [异常] {local_problem}，可用 --file 指定文件')
+
+    print('\n3. Filebeat 服务、输入和读取进度', flush=True)
+    print(f'  运行中，PID {process.name}' if process else '  未获取到 filebeat.service 的运行进程')
+    print(f'  主配置 {config}')
+    config_status, output = run(['filebeat', 'test', 'config', *beat_options])
+    print('  配置校验通过' if config_status == 0 else '  配置校验失败')
+    if config_status:
+        print_output(output)
+    exported = ''
+    matched_input = ''
+    if not config_status:
+        status, output = run(['filebeat', 'export', 'config', *beat_options])
+        if status == 0:
+            exported = output
+            if files:
+                try:
+                    matched_input = input_reference(exported, sample, config, config_dir)
+                except ValueError:
+                    pass
+                print(f'  样本路径匹配到 {matched_input}' if matched_input else '  未识别到匹配样本的输入路径')
+        else:
+            print('  无法读取 Filebeat 导出的有效配置')
+
+    try:
+        opened = open_status_files(process, {path for path, _ in files})
+    except OSError as error:
+        print(f'  无法读取 Filebeat 打开的文件列表 {error}')
+        opened = {}
+    try:
+        offsets = registry_offsets(registry)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f'  无法读取 registry {registry}，{error}')
+        offsets = None
+
+    for path, stat in files:
+        report_file(path, stat, event if path == sample else last_event(path), opened, offsets)
+    selected = {(stat.st_dev, stat.st_ino) for _, stat in files}
+    for identity, (path, position, size) in opened.items():
+        if identity not in selected:
+            print(f'  Filebeat 还打开了 {path}，读取位置 {position} / {size} 字节')
+
+    print('\n4. Elasticsearch 输出连接和实际入库', flush=True)
+    output_status = None
+    if not config_status:
+        output_status, output = run([
+            'filebeat', 'test', 'output', *beat_options,
+            '-E', 'output.elasticsearch.timeout=8s',
+        ], timeout=12)
+        print('  输出连接测试通过' if output_status == 0 else '  输出连接测试失败')
+        print_output('\n'.join(line for line in output.splitlines() if '"log.logger":"add_cloud_metadata"' not in line))
+    ingest, evidence = 'unknown', '缺少可查询的采样或 Filebeat 输出配置'
+    if exported and event is not None:
+        try:
+            ingest, evidence = query_status(exported, sample, event)
+        except (ValueError, OSError):
+            evidence = '无法复用 Filebeat 的 ES 输出配置完成入库查询'
+    print(f'  入库核对：{evidence}')
+    master_missing = report_recent_errors()
+
+    print('\n-----------------------')
+    print('分析结果')
+    problems = []
+    if cron_failed or local_problem:
+        problems.append(('主机采集', local_problem or '采集 cron 服务未运行',
+                         '查看 cron 和 report-collector.log，确认采集脚本能生成新记录。'))
+    if config_status or process is None:
+        problems.append(('Filebeat 服务', '服务未运行或配置校验失败', '检查服务状态及 Filebeat 配置错误。'))
+    if output_status:
+        if master_missing:
+            problems.append(('Filebeat → ES', 'ES 集群未发现主节点，Filebeat 输出失败',
+                             '检查 ES 集群的主节点选举和节点间连通性，恢复后重新检测。'))
+        else:
+            problems.append(('Filebeat → ES', '输出连接或 ES 握手失败',
+                             '先处理输出测试和发送日志中的错误，再复查积压是否消化。'))
+
+    if problems:
+        for stage, problem, next_step in problems:
+            print(f'  [异常] {stage}，{problem}\n  下一步：{next_step}')
+    elif ingest == 'confirmed':
+        print(f'  [正常] {evidence}，本地采集到 ES 入库链路已验证。')
+    elif ingest == 'pending':
+        identity = (sample_stat.st_dev, sample_stat.st_ino)
+        committed = offsets.get((str(sample), identity)) if offsets is not None else None
+        if committed is not None and committed >= sample_stat.st_size:
+            print('  [待确认] registry 已到达文件末尾，ES 尚未查到本次采样。检查发送错误和索引路由。')
+        elif identity in opened or committed is not None:
+            print('  [待确认] Filebeat 已识别样本文件，ES 尚未查到本次采样。复查读取和发送进度。')
+        elif matched_input:
+            print('  [待确认] 输入路径匹配，尚无样本文件的读取证据。复查 Filebeat 输入与扫描日志。')
+        else:
+            print('  [待确认] 暂无样本文件的读取证据。先核对 Filebeat 输入路径及启用状态。')
+    else:
+        print(f'  [待确认] {evidence}。')
+    print('-----------------------')
+
+
+if __name__ == '__main__':
+    main()

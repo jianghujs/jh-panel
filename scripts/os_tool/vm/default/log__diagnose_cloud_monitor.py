@@ -38,6 +38,8 @@ SEND_ERRORS = re.compile(
     r'security_exception|pipeline.+(?:not exist|not found)', re.I,
 )
 BULK_ITEM_ERROR = re.compile(r'Bulk item insert failed \(i=\d+, status=(\d{3})\):\s*(.*)', re.I | re.S)
+SHARD_REFERENCE = re.compile(r'^\[([a-z0-9._-]{1,200})\]\[(\d{1,9})\]')
+SHARD_CORRUPTION = re.compile(r'corrupt_?index_?exception|translog_?corrupted_?exception', re.I)
 
 
 def report_cron():
@@ -482,6 +484,13 @@ def bulk_item_summary(message):
     summary = [f'HTTP {status}']
     if isinstance(error, dict):
         # Reasons may include source document values. Keep only structured metadata.
+        if error.get('type') == 'unavailable_shards_exception':
+            reason = error.get('reason')
+            reference = SHARD_REFERENCE.match(reason) if isinstance(reason, str) else None
+            if reference:
+                index, shard = reference.groups()
+                error['index'] = error.get('index') or index
+                error['shard'] = error['shard'] if error.get('shard') is not None else shard
         for key, label in (('type', '类型'), ('index', '索引'), ('shard', '分片')):
             value = str(error.get(key, ''))
             if re.fullmatch(r'[a-zA-Z0-9_.-]{1,200}', value):
@@ -491,6 +500,84 @@ def bulk_item_summary(message):
         if isinstance(cause, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,100}', cause):
             summary.append(f'底层类型 {cause}')
     return '，'.join(summary)
+
+
+def report_unavailable_shards(connection, summaries):
+    print('\n7. 批量失败涉及的 ES 分片（只读）', flush=True)
+    if connection is None:
+        print('  无法从 Filebeat 配置确定 ES 查询地址。')
+        return []
+
+    # Only explain the shard named by the failed event, never an arbitrary shard.
+    references = set()
+    for summary in summaries:
+        match = re.search(r'，索引 ([a-z0-9._-]{1,200})，分片 (\d{1,9})(?:，|$)', summary)
+        if match:
+            references.add(match.groups())
+    if not references:
+        health, error = es_request(connection, '/_cluster/health?level=indices&timeout=3s'
+                                   '&filter_path=timed_out,indices.*.status')
+        if error is not None:
+            detail = f'HTTP {error}' if isinstance(error, int) else error
+            print(f'  [待确认] 无法查询全量索引健康状态，{detail}。')
+            return []
+        if health.get('timed_out'):
+            print('  [待确认] 全量索引健康检查超时。')
+            return []
+        red = sorted(index for index, item in health.get('indices', {}).items() if item.get('status') == 'red')
+        if red:
+            print(f'  当前有 {len(red)} 个红色索引，其中包括 {"、".join(red[:5])}。')
+            print('  批量错误未提供索引和分片编号，这些索引仅供排查。')
+        else:
+            print('  批量错误未提供索引和分片编号。返回的健康状态中未发现红色索引。')
+        return []
+
+    findings = []
+    for index, shard in sorted(references):
+        print(f'  批量写入失败涉及索引 {index}，分片 {shard}')
+        result, error = es_request(connection, '/_cluster/allocation/explain?filter_path=current_state,'
+                                   'can_allocate,allocate_explanation,unassigned_info.reason,unassigned_info.details,'
+                                   'node_allocation_decisions.node_name,node_allocation_decisions.deciders,'
+                                   'node_allocation_decisions.store.store_exception',
+                                   {'index': index, 'shard': int(shard), 'primary': True})
+        if error is not None:
+            detail = f'HTTP {error}' if isinstance(error, int) else error
+            print(f'  [待确认] 无法读取主分片分配详情，{detail}。')
+            continue
+        state = result.get('current_state', '未知')
+        allocation = result.get('can_allocate', '未知')
+        print(f'  主分片当前状态 {state}，可否分配 {allocation}')
+        unassigned = result.get('unassigned_info', {})
+        reason = unassigned.get('reason')
+        if reason:
+            print(f'  未分配原因 {reason}')
+        if result.get('allocate_explanation'):
+            print_output(result['allocate_explanation'][:500])
+        nodes = result.get('node_allocation_decisions', [])
+        errors = [node.get('store', {}).get('store_exception') for node in nodes]
+        corruption = SHARD_CORRUPTION.search(json.dumps([unassigned.get('details'), errors]))
+        label = f'{index} 分片 {shard}'
+        if corruption:
+            print(f'  ES 返回了存储损坏异常 {corruption[0]}。')
+            findings.append((f'{label} 有分片存储损坏证据（{corruption[0]}）',
+                             '核对健康副本和可用快照。确认可恢复范围前保留现有数据。'))
+        elif allocation == 'no_valid_shard_copy':
+            findings.append((f'{label} 当前没有可用分片副本，损坏原因尚待确认',
+                             '核对原数据节点是否恢复、数据盘是否挂载，以及是否有可用快照。'))
+        elif state == 'unassigned':
+            detail = f'{reason or "原因未知"}，can_allocate={allocation}'
+            findings.append((f'{label} 主分片未分配（{detail}）',
+                             '按分配规则处理；优先恢复节点、磁盘或分配条件。'))
+        elif state == 'started':
+            print('  主分片当前已启动。日志反映的是批量请求失败时的状态。')
+            findings.append((f'{label} 写入时不可用，当前主分片已启动',
+                             '复跑检测，确认 Filebeat 偏移推进，且新的采样已入库。'))
+        for node in nodes[:5]:
+            for decision in node.get('deciders', []):
+                if decision.get('decision') in ('NO', 'THROTTLE'):
+                    print_output(f'{node.get("node_name", "未知节点")} {decision.get("decider", "未知规则")} '
+                                 f'{decision["decision"]}，{decision.get("explanation", "")[:350]}')
+    return findings
 
 
 def recent_filebeat_logs(log_dir, cutoff, pattern, deadline=None):
@@ -728,6 +815,25 @@ def report_progress(process, registry, sample, identity, position, committed):
         print(f'  {PROGRESS_INTERVAL} 秒内 registry 偏移未推进。')
 
 
+def report_conclusion(host_id, target, evidence, status, conclusions, actions):
+    print('\n==========================链路检测完成==========================')
+    print('------------------------------基本信息------------------------------')
+    print(f'- 监控主机：{host_id}')
+    if target:
+        connection, index = target
+        print(f'- Elasticsearch：{connection[2]}')
+        print(f'- 主机状态写入目标：{index}')
+    print(f'- 样本入库核对：{evidence}')
+    print('\n------------------------------问题结论------------------------------')
+    for conclusion in conclusions:
+        print(f'- [{status}] {conclusion}')
+    if actions:
+        print('\n----------------------------后续操作指引----------------------------')
+        for number, action in enumerate(dict.fromkeys(actions), 1):
+            print(f'{number}. {action}')
+    print('====================================================================')
+
+
 def main():
     parser = argparse.ArgumentParser(description='主机到云监控链路检测')
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
@@ -858,9 +964,11 @@ def main():
         es_findings = report_es_write_checks(*(write_target or (None, None)))
     if args.debug_capture or (bulk_failed and not bulk_items and process is not None):
         bulk_items = sorted(set(bulk_items + capture_bulk_errors(log_dir)))
+    shard_errors = [item for item in bulk_items if '类型 unavailable_shards_exception' in item]
+    shard_findings = []
+    if shard_errors:
+        shard_findings = report_unavailable_shards(write_target[0] if write_target else None, shard_errors)
 
-    print('\n-----------------------')
-    print('分析结果')
     problems = []
     if cron_failed or local_problem:
         problems.append(('主机采集', local_problem or '采集 cron 服务未运行',
@@ -884,31 +992,50 @@ def main():
         else:
             next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
         problems.append(('主机状态入库', evidence, next_step))
+    if shard_errors:
+        problems.append(('ES 分片', '批量写入时存在不可用分片，Filebeat 收到 HTTP 503',
+                         '按报错时间和索引核对 ES 日志。该批次可能混合多个输入。'))
+        for finding, action in shard_findings:
+            problems.append(('ES 分片分配', finding, action))
+        if not shard_findings:
+            problems.append(('分片损坏待确认', '现有证据只能确认分片在写入时不可用',
+                             '核对第 7 节的索引线索和 ES 节点日志，确认损坏及备份情况后再决定恢复方式。'))
     if (bulk_failed or bulk_items) and not output_status:
         if bulk_items:
-            problems.append(('Filebeat 批量写入', '；'.join(bulk_items),
-                             '结合第 5 节的时间和索引核对 ES 日志。该批次可能混合多个 Filebeat 输入。'))
+            other_errors = [item for item in bulk_items if item not in shard_errors]
+            if other_errors:
+                problems.append(('Filebeat 批量写入', '；'.join(other_errors),
+                                 '结合日志时间和索引核对 ES 日志。'))
         else:
             problems.append(('Filebeat 批量写入', '出现需要重试的批量写入失败',
                              '获取 Filebeat 的单条写入状态码和错误类型，再按对应时间核对 ES 日志。'))
 
     if problems:
-        for stage, problem, next_step in problems:
-            print(f'  [异常] {stage}，{problem}\n  下一步：{next_step}')
+        status = '异常'
+        conclusions = [f'{stage}：{problem}' for stage, problem, _ in problems]
+        actions = [next_step for _, _, next_step in problems]
     elif ingest == 'confirmed':
-        print(f'  [正常] {evidence}，本地采集到 ES 入库链路已验证。')
+        status = '正常'
+        conclusions = ['本地采集到 ES 入库链路已验证。']
+        actions = []
     elif ingest == 'pending':
+        status = '待确认'
+        conclusions = [evidence]
         if committed is not None and committed >= sample_stat.st_size:
-            print('  [待确认] registry 已到达文件末尾，ES 尚未查到本次采样。检查发送错误和索引路由。')
+            actions = ['registry 已到达文件末尾，检查发送错误和索引路由。']
         elif identity in opened or committed is not None:
-            print('  [待确认] Filebeat 已识别样本文件，ES 尚未查到本次采样。复查读取和发送进度。')
+            actions = ['Filebeat 已识别样本文件，复查读取和发送进度。']
         elif matched_input:
-            print('  [待确认] 输入路径匹配，尚无样本文件的读取证据。复查 Filebeat 输入与扫描日志。')
+            actions = ['输入路径匹配，复查 Filebeat 输入与扫描日志。']
         else:
-            print('  [待确认] 暂无样本文件的读取证据。先核对 Filebeat 输入路径及启用状态。')
+            actions = ['暂无样本文件的读取证据，核对 Filebeat 输入路径及启用状态。']
     else:
-        print(f'  [待确认] {evidence}。')
-    print('-----------------------')
+        status = '待确认'
+        conclusions = [evidence]
+        actions = []
+    host = event.get('host') if event else None
+    host_id = host.get('host_id') if isinstance(host, dict) else None
+    report_conclusion(host_id or '未知', write_target, evidence, status, conclusions, actions)
 
 
 if __name__ == '__main__':

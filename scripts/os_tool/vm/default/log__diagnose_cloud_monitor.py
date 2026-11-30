@@ -40,6 +40,21 @@ SEND_ERRORS = re.compile(
 BULK_ITEM_ERROR = re.compile(r'Bulk item insert failed \(i=\d+, status=(\d{3})\):\s*(.*)', re.I | re.S)
 SHARD_REFERENCE = re.compile(r'^\[([a-z0-9._-]{1,200})\]\[(\d{1,9})\]')
 SHARD_CORRUPTION = re.compile(r'corrupt_?index_?exception|translog_?corrupted_?exception', re.I)
+ANSI_STYLES = {'heading': '1;36', '正常': '1;32', '异常': '1;31', '待确认': '1;33'}
+
+
+def style(text, kind):
+    if not sys.stdout.isatty() or os.environ.get('NO_COLOR') or os.environ.get('TERM') == 'dumb':
+        return text
+    return f'\033[{ANSI_STYLES[kind]}m{text}\033[0m'
+
+
+def section(title):
+    print(f'\n{style("── " + title + " ──", "heading")}\n', flush=True)
+
+
+def status_line(status, message):
+    print(f'  {style(f"[{status}]", status)} {message}')
 
 
 def report_cron():
@@ -51,11 +66,11 @@ def report_cron():
         entries = []
     if entries and status == 0:
         schedule = ' '.join(entries[0].split()[:5])
-        print(f'  [正常] cron 服务运行中，采集计划 {schedule}')
+        status_line('正常', f'cron 服务运行中，采集计划 {schedule}')
     elif entries:
-        print('  [异常] 找到采集计划，cron.service 当前未运行')
+        status_line('异常', '找到采集计划，cron.service 当前未运行')
     else:
-        print(f'  [待确认] {CRON_FILE} 中未找到采集计划，可检查其他调度入口')
+        status_line('待确认', f'{CRON_FILE} 中未找到采集计划，可检查其他调度入口')
     return bool(entries) and status != 0
 
 
@@ -154,33 +169,35 @@ def last_event(path):
 
 def report_file(path, stat, event, opened, offsets):
     modified = datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
-    print(f'- {path}\n  大小 {stat.st_size} 字节，最近写入 {modified}')
+    print(f'\n  {style("文件", "heading")}  {path}')
+    print(f'    大小 {stat.st_size:,} 字节，最近写入 {modified}')
     if event is not None:
-        print(f"  最后一行 JSON 有效，采集时间 {event.get('add_time', '无 add_time 字段')}")
+        print(f"    最后一行 JSON 有效，采集时间 {event.get('add_time', '无 add_time 字段')}")
     else:
-        print('  最后一行无法读取或不是 JSON 对象')
+        status_line('异常', '最后一行无法读取或不是 JSON 对象')
 
     identity = (stat.st_dev, stat.st_ino)
     entry = opened.get(identity)
     if entry:
-        print(f'  Filebeat 已打开，当前文件读取位置 {entry[1]} / {entry[2]} 字节')
+        print(f'    Filebeat 已打开，当前文件读取位置 {entry[1]:,} / {entry[2]:,} 字节')
     else:
-        print('  本次检查时 Filebeat 未打开该文件，读到 EOF 后也可能已关闭')
+        print('    本次检查时 Filebeat 未打开该文件，读到 EOF 后也可能已关闭')
 
     if offsets is None:
         return
     offset = offsets.get((str(path), identity))
     if offset is None:
-        print('  registry 暂无该文件的持久化偏移')
+        print('    registry 暂无该文件的持久化偏移')
     elif offset <= stat.st_size:
-        print(f'  registry 已持久化 {offset} / {stat.st_size} 字节')
+        print(f'    registry 已持久化 {offset:,} / {stat.st_size:,} 字节')
     else:
-        print(f'  registry 偏移 {offset} 超过检查时的文件大小 {stat.st_size}，可复查文件是否被截断')
+        status_line('待确认', f'registry 偏移 {offset:,} 超过检查时的文件大小 {stat.st_size:,}，可复查文件是否被截断')
 
 
-def print_output(output):
+def print_output(output, kind=None):
     for line in output.splitlines()[-12:]:
-        print('  ' + re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', line))
+        line = re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', line)
+        print('    ' + (style(line, kind) if kind else line))
 
 
 def config_block(config, key, indent=0):
@@ -260,7 +277,7 @@ def es_request(connection, path, query=None):
 
 
 def report_es_write_checks(connection, target):
-    print('\n6. ES 写入端检查（只读）', flush=True)
+    section('6. ES 写入端检查（只读）')
     if connection is None:
         print('  无法从 Filebeat 配置确定 ES 地址或当前写入目标。')
         return []
@@ -271,12 +288,12 @@ def report_es_write_checks(connection, target):
     def check(label, path, missing=''):
         result, error = es_request(connection, path)
         if error in (401, 403):
-            print(f'  [待确认] {label}返回 HTTP {error}，Filebeat 凭据无法读取此项。')
+            status_line('待确认', f'{label}返回 HTTP {error}，Filebeat 凭据无法读取此项。')
         elif error == 404 and missing:
-            print(f'  [待确认] {missing}')
+            status_line('待确认', missing)
         elif error is not None:
             detail = f'HTTP {error}' if isinstance(error, int) else error
-            print(f'  [待确认] {label}查询失败，{detail}。')
+            status_line('待确认', f'{label}查询失败，{detail}。')
         return result
 
     streams = check('数据流元数据', f'/_data_stream/{index}?filter_path=data_streams.name,data_streams.indices.index_name',
@@ -306,14 +323,14 @@ def report_es_write_checks(connection, target):
                    '尚未解析到目标索引，需结合 Filebeat 日志判断是否创建失败。')
     if health:
         if health.get('timed_out'):
-            print('  [待确认] ES 健康检查超时。')
+            status_line('待确认', 'ES 健康检查超时。')
         for name, details in health.get('indices', {}).items():
             pending = details.get('unassigned_primary_shards')
             status = details.get('status', '未知')
             if pending is None:
-                print(f'  分片 {name}，状态 {status}')
+                print(f'  分片 {name}，状态 {shard_health_label(status)}')
             else:
-                print(f'  分片 {name}，状态 {status}，未分配主分片 {pending}')
+                print(f'  分片 {name}，状态 {shard_health_label(status)}，未分配主分片 {pending}')
             if pending or status == 'red':
                 findings.append(f'{name} 有主分片不可用')
 
@@ -345,7 +362,7 @@ def report_es_write_checks(connection, target):
     if nodes is not None:
         print('  线程池统计（拒绝为节点启动以来的累计次数）')
         if nodes.get('_nodes', {}).get('failed'):
-            print('  [待确认] 部分节点未返回线程池统计。')
+            status_line('待确认', '部分节点未返回线程池统计。')
         for node in nodes.get('nodes', {}).values():
             for pool in ('write', 'write_coordination'):
                 stats = node.get('thread_pool', {}).get(pool)
@@ -353,7 +370,7 @@ def report_es_write_checks(connection, target):
                     print(f'  {node.get("name", "未知节点")} {pool}，活动 {stats.get("active", "?")}，'
                           f'排队 {stats.get("queue", "?")}，累计拒绝 {stats.get("rejected", "?")}')
     for finding in findings:
-        print(f'  [异常] {finding}')
+        status_line('异常', finding)
     if not findings:
         print('  已返回的检查项中未确认 ES 写入阻塞。要定位具体批量失败，仍需对应的状态码或 ES 日志。')
     return findings
@@ -503,7 +520,7 @@ def bulk_item_summary(message):
 
 
 def report_unavailable_shards(connection, summaries):
-    print('\n7. 批量失败涉及的 ES 分片（只读）', flush=True)
+    section('7. 批量失败涉及的 ES 分片（只读）')
     if connection is None:
         print('  无法从 Filebeat 配置确定 ES 查询地址。')
         return []
@@ -519,10 +536,10 @@ def report_unavailable_shards(connection, summaries):
                                    '&filter_path=timed_out,indices.*.status')
         if error is not None:
             detail = f'HTTP {error}' if isinstance(error, int) else error
-            print(f'  [待确认] 无法查询全量索引健康状态，{detail}。')
+            status_line('待确认', f'无法查询全量索引健康状态，{detail}。')
             return []
         if health.get('timed_out'):
-            print('  [待确认] 全量索引健康检查超时。')
+            status_line('待确认', '全量索引健康检查超时。')
             return []
         red = sorted(index for index, item in health.get('indices', {}).items() if item.get('status') == 'red')
         if red:
@@ -542,7 +559,7 @@ def report_unavailable_shards(connection, summaries):
                                    {'index': index, 'shard': int(shard), 'primary': True})
         if error is not None:
             detail = f'HTTP {error}' if isinstance(error, int) else error
-            print(f'  [待确认] 无法读取主分片分配详情，{detail}。')
+            status_line('待确认', f'无法读取主分片分配详情，{detail}。')
             continue
         state = result.get('current_state', '未知')
         allocation = result.get('can_allocate', '未知')
@@ -558,7 +575,7 @@ def report_unavailable_shards(connection, summaries):
         corruption = SHARD_CORRUPTION.search(json.dumps([unassigned.get('details'), errors]))
         label = f'{index} 分片 {shard}'
         if corruption:
-            print(f'  ES 返回了存储损坏异常 {corruption[0]}。')
+            status_line('异常', f'ES 返回了存储损坏异常 {corruption[0]}。')
             findings.append((f'{label} 有分片存储损坏证据（{corruption[0]}）',
                              '核对健康副本和可用快照。确认可恢复范围前保留现有数据。'))
         elif allocation == 'no_valid_shard_copy':
@@ -620,7 +637,7 @@ def recent_filebeat_logs(log_dir, cutoff, pattern, deadline=None):
 
 
 def report_recent_errors(log_dir):
-    print('\n5. 近期 Filebeat 发送、拒绝和队列日志', flush=True)
+    section('5. 近期 Filebeat 发送、拒绝和队列日志')
     recent = recent_filebeat_logs(log_dir, time() - 30 * 60, '(?i)' + SEND_ERRORS.pattern + '|non-zero metrics')
     messages = set()
     bulk_items = set()
@@ -636,7 +653,7 @@ def report_recent_errors(log_dir):
             summary = bulk_item_summary(message)
             if summary:
                 if summary not in bulk_items and len(bulk_items) < 5:
-                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}')
+                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}', '异常')
                     bulk_items.add(summary)
                 continue
             master_missing |= 'master_not_discovered_exception' in message
@@ -644,7 +661,7 @@ def report_recent_errors(log_dir):
             # Index rejection details can contain the original event body.
             message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
             if message not in messages and len(messages) < 3:
-                print_output(f'{when} [{source}] {message}')
+                print_output(f'{when} [{source}] {message}', '异常')
             messages.add(message)
         if not metrics_found and isinstance(payload.get('monitoring'), dict):
             metrics = payload['monitoring'].get('metrics', {}).get('libbeat', {})
@@ -662,7 +679,7 @@ def report_recent_errors(log_dir):
     if not messages and not bulk_items:
         print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
     if bulk_failed and not bulk_items:
-        print('  批量失败摘要缺少单条状态码。')
+        status_line('待确认', '批量失败摘要缺少单条状态码。')
     if not metrics_found:
         print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
     return master_missing, bulk_failed, sorted(bulk_items)
@@ -687,7 +704,7 @@ def restart_filebeat():
 
 
 def capture_bulk_errors(log_dir):
-    print('\n临时采集 Filebeat Elasticsearch 调试日志', flush=True)
+    section('临时采集 Filebeat Elasticsearch 调试日志')
     if not sys.stdin.isatty():
         print('  请在终端运行脚本，以便确认是否临时开启调试。')
         return []
@@ -758,7 +775,7 @@ def capture_bulk_errors(log_dir):
                 summary = bulk_item_summary(message) if isinstance(message, str) else None
                 if summary and summary not in summaries:
                     when = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
-                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}')
+                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}', '异常')
                     summaries.append(summary)
                 if len(summaries) == 5:
                     break
@@ -772,7 +789,7 @@ def capture_bulk_errors(log_dir):
     except FileExistsError:
         print(f'  检测到已有临时配置 {DEBUG_DROP_IN}，请检查是否有另一轮采集正在运行。')
     except (OSError, RuntimeError) as error:
-        print(f'  [异常] 调试采集失败，{error}')
+        status_line('异常', f'调试采集失败，{error}')
     finally:
         # Ignore repeated interrupts while restoring the original service settings.
         previous_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -781,9 +798,9 @@ def capture_bulk_errors(log_dir):
             if created:
                 DEBUG_DROP_IN.unlink(missing_ok=True)
                 restart_filebeat()
-                print('  已撤销临时调试配置并恢复原启动参数。')
+                status_line('正常', '已撤销临时调试配置并恢复原启动参数。')
         except (OSError, RuntimeError) as error:
-            print(f'  [异常] 未能恢复 Filebeat，{error}')
+            status_line('异常', f'未能恢复 Filebeat，{error}')
             print(f'  请检查 {DEBUG_DROP_IN}、systemctl daemon-reload 和 systemctl restart filebeat.service。')
             raise SystemExit(1)
         finally:

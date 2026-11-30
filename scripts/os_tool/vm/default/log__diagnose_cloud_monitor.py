@@ -29,6 +29,7 @@ DATA_DIRS = (
 CRON_FILE = Path('/etc/cron.d/jh-monitor-report-collector')
 MAX_SAMPLE_AGE = 15 * 60
 PROGRESS_INTERVAL = 8
+BULK_DETAIL_MAX_GAP = 30
 DEBUG_CAPTURE_SECONDS = 120
 DEBUG_DROP_IN = Path('/run/systemd/system/filebeat.service.d/99-jh-monitor-es-capture.conf')
 SEND_ERRORS = re.compile(
@@ -543,8 +544,10 @@ def shard_repair_steps(connection, index):
 
     current = backing[-1]['index_name']
     if current != index:
-        return [f'{index} 已是 {owner} 的历史索引，当前写入索引为 {current}。'
-                '检查该写入索引的分片状态与最新采样入库情况。']
+        print(f'  数据流 {owner} 已切换，当前写入索引 {current}')
+        current_health = report_current_write_index(connection, current)
+        return [f'{index} 已是历史索引。当前写入索引 {current}，{current_health}。'
+                '若仍有新的批量失败，采集最新调试日志，核对本次失败涉及的索引。']
 
     return [
         f'在 Kibana Dev Tools 复查 {owner} 的最后一个后备索引仍为 {index}。\n'
@@ -554,6 +557,39 @@ def shard_repair_steps(connection, index):
         f'检查 rolled_over 和 shards_acknowledged 均为 true。若请求超时，先查数据流是否已切换。\n'
         f'GET {stream_path}',
     ]
+
+
+def report_current_write_index(connection, index):
+    path = '/' + quote(index, safe='')
+    health, error = es_request(connection, f'/_cluster/health{path}?level=indices&timeout=3s'
+                               '&filter_path=timed_out,indices.*.status,indices.*.unassigned_primary_shards')
+    info = (health or {}).get('indices', {}).get(index, {})
+    state = info.get('status')
+    if error is not None or (health or {}).get('timed_out') or not state:
+        status_line('待确认', '无法确认当前写入索引的分片状态。')
+        health_text = '分片状态待确认'
+    else:
+        health_text = f'分片状态 {state}'
+        pending = info.get('unassigned_primary_shards')
+        if pending is not None:
+            health_text += f'，未分配主分片 {pending}'
+        print(f'  当前写入索引{health_text.replace(state, shard_health_label(state), 1)}')
+
+    result, error = es_request(connection, path + '/_search?allow_partial_search_results=false', {
+        'size': 1, 'track_total_hits': False, '_source': ['@timestamp'],
+        'sort': [{'@timestamp': {'order': 'desc', 'unmapped_type': 'date'}}],
+    })
+    hits = (result or {}).get('hits', {}).get('hits')
+    if error is not None or hits is None:
+        status_line('待确认', '无法查询当前写入索引中的文档。')
+        return f'{health_text}，实际入库待确认'
+    if not hits:
+        status_line('待确认', '当前写入索引暂未查到文档。')
+        return f'{health_text}，暂未查到文档'
+    timestamp = hits[0].get('_source', {}).get('@timestamp')
+    evidence = f'已查到文档，最新事件时间 {timestamp}' if timestamp else '已查到文档'
+    status_line('正常', f'当前写入索引{evidence}。')
+    return f'{health_text}，{evidence}'
 
 
 def report_unavailable_shards(connection, summaries, repair_steps=None):
@@ -683,6 +719,8 @@ def report_recent_errors(log_dir):
     metrics_found = False
     master_missing = False
     bulk_failed = False
+    latest_bulk_failure = None
+    latest_bulk_detail = None
     for timestamp, source, payload in recent:
         if not isinstance(payload, dict):
             continue
@@ -691,12 +729,17 @@ def report_recent_errors(log_dir):
         if isinstance(message, str) and SEND_ERRORS.search(message):
             summary = bulk_item_summary(message)
             if summary:
+                if latest_bulk_detail is None:
+                    latest_bulk_detail = timestamp
                 if summary not in bulk_items and len(bulk_items) < 5:
                     print_output(f'{when} [{source}] 批量单条写入失败，{summary}', '异常')
                     bulk_items.add(summary)
                 continue
             master_missing |= 'master_not_discovered_exception' in message
-            bulk_failed |= 'temporary bulk send failure' in message.lower()
+            if 'temporary bulk send failure' in message.lower():
+                bulk_failed = True
+                if latest_bulk_failure is None:
+                    latest_bulk_failure = timestamp
             # Index rejection details can contain the original event body.
             message = re.split(r'\s*[: ]+event[ =:{]', message, maxsplit=1)[0][:420]
             if message not in messages and len(messages) < 3:
@@ -717,11 +760,14 @@ def report_recent_errors(log_dir):
                 metrics_found = True
     if not messages and not bulk_items:
         print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
-    if bulk_failed and not bulk_items:
-        status_line('待确认', '批量失败摘要缺少单条状态码。')
+    fresh_detail_needed = bulk_failed and (
+        latest_bulk_detail is None or latest_bulk_failure - latest_bulk_detail > BULK_DETAIL_MAX_GAP
+    )
+    if fresh_detail_needed:
+        status_line('待确认', '最新批量失败缺少同时段的单条详情，历史错误不能确定最新失败涉及的索引。')
     if not metrics_found:
         print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
-    return master_missing, bulk_failed, sorted(bulk_items)
+    return master_missing, bulk_failed, sorted(bulk_items), fresh_detail_needed
 
 
 def debug_is_enabled(process):
@@ -1041,12 +1087,15 @@ def main():
             report_progress(process, registry, sample, identity, position, committed)
 
     log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
-    master_missing, bulk_failed, bulk_items = report_recent_errors(log_dir)
+    master_missing, bulk_failed, bulk_items, fresh_detail_needed = report_recent_errors(log_dir)
     es_findings = []
     if args.es_check or (output_status == 0 and (bulk_failed or bulk_items or ingest == 'delayed')):
         es_findings = report_es_write_checks(*(write_target or (None, None)))
-    if args.debug_capture or (bulk_failed and not bulk_items and process is not None):
-        bulk_items = sorted(set(bulk_items + capture_bulk_errors(log_dir)))
+    if args.debug_capture or (fresh_detail_needed and process is not None):
+        captured = capture_bulk_errors(log_dir)
+        if captured:
+            bulk_items = sorted(set(bulk_items + captured))
+            fresh_detail_needed = False
     shard_errors = [item for item in bulk_items if '类型 unavailable_shards_exception' in item]
     shard_findings = []
     repair_steps = []
@@ -1082,13 +1131,16 @@ def main():
             next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
         problems.append(('主机状态入库', evidence, next_step))
     if shard_errors:
-        problems.append(('ES 分片', '批量写入时存在不可用分片，Filebeat 收到 HTTP 503',
+        problems.append(('ES 分片', '已记录的批量写入曾因分片不可用收到 HTTP 503',
                          '按报错时间和索引核对 ES 日志。该批次可能混合多个输入。'))
         for finding, action in shard_findings:
             problems.append(('ES 分片分配', finding, action))
         if not shard_findings:
             problems.append(('分片损坏待确认', '现有证据只能确认分片在写入时不可用',
                              '核对第 7 节的索引线索和 ES 节点日志，确认损坏及备份情况后再决定恢复方式。'))
+    if fresh_detail_needed and bulk_items:
+        problems.append(('最新批量写入失败', '缺少同时段的单条详情，当前失败索引待确认',
+                         '使用 --debug-capture 重新捕获状态码、错误类型和索引。'))
     if (bulk_failed or bulk_items) and not output_status:
         if bulk_items:
             other_errors = [item for item in bulk_items if item not in shard_errors]

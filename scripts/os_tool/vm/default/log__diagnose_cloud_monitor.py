@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import ssl
 from stat import S_ISREG
 import subprocess
-from time import sleep, time
+import sys
+from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
@@ -27,6 +29,8 @@ DATA_DIRS = (
 CRON_FILE = Path('/etc/cron.d/jh-monitor-report-collector')
 MAX_SAMPLE_AGE = 15 * 60
 PROGRESS_INTERVAL = 8
+DEBUG_CAPTURE_SECONDS = 120
+DEBUG_DROP_IN = Path('/run/systemd/system/filebeat.service.d/99-jh-monitor-es-capture.conf')
 SEND_ERRORS = re.compile(
     r'failed to connect|failed to publish|cannot index|failed to index|error publishing|'
     r'dropping event|bulk.+(?:fail|reject|error)|failed to perform any bulk|mapper_parsing_exception|'
@@ -489,11 +493,14 @@ def bulk_item_summary(message):
     return '，'.join(summary)
 
 
-def report_recent_errors(log_dir):
-    print('\n5. 近期 Filebeat 发送、拒绝和队列日志', flush=True)
-    _, output = run([
-        'journalctl', '-u', 'filebeat', '--since', '30 minutes ago', '--no-pager', '-o', 'json',
-        '-r', '-n', '120', '-g', '(?i)' + SEND_ERRORS.pattern + '|non-zero metrics',
+def recent_filebeat_logs(log_dir, cutoff, pattern, deadline=None):
+    def read(command):
+        timeout = deadline - monotonic() if deadline is not None else 10
+        return run(command, timeout=timeout)[1] if timeout > 0 else ''
+
+    output = read([
+        'journalctl', '-u', 'filebeat', '--since', f'@{int(cutoff)}', '--no-pager', '-o', 'json',
+        '-r', '-n', '120', '-g', pattern,
     ])
     recent = []
     for line in output.splitlines():
@@ -502,19 +509,17 @@ def report_recent_errors(log_dir):
             message = entry.get('MESSAGE', '')
             timestamp = int(entry['__REALTIME_TIMESTAMP']) / 1e6
             payload = json.loads(message) if isinstance(message, str) and message.startswith('{') else {'message': message}
-            recent.append((timestamp, 'journal', payload))
+            if timestamp >= cutoff:
+                recent.append((timestamp, 'journal', payload))
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
 
-    cutoff = time() - 30 * 60
     try:
         log_files = sorted(log_dir.glob('filebeat*.ndjson'), key=lambda path: path.stat().st_mtime, reverse=True)
     except OSError:
         log_files = []
     for path in log_files[:3]:
-        status, content = run(['tail', '-n', '200', '--', str(path)])
-        if status:
-            continue
+        content = read(['tail', '-n', '200', '--', str(path)])
         for line in content.splitlines():
             try:
                 payload = json.loads(line)
@@ -524,12 +529,18 @@ def report_recent_errors(log_dir):
             if timestamp >= cutoff:
                 recent.append((timestamp, path.name, payload))
 
+    return sorted(recent, key=lambda item: item[0], reverse=True)
+
+
+def report_recent_errors(log_dir):
+    print('\n5. 近期 Filebeat 发送、拒绝和队列日志', flush=True)
+    recent = recent_filebeat_logs(log_dir, time() - 30 * 60, '(?i)' + SEND_ERRORS.pattern + '|non-zero metrics')
     messages = set()
     bulk_items = set()
     metrics_found = False
     master_missing = False
     bulk_failed = False
-    for timestamp, source, payload in sorted(recent, key=lambda item: item[0], reverse=True):
+    for timestamp, source, payload in recent:
         if not isinstance(payload, dict):
             continue
         when = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
@@ -564,10 +575,134 @@ def report_recent_errors(log_dir):
     if not messages and not bulk_items:
         print(f'  journal 和 {log_dir} 的近期文件中未发现匹配的写入错误')
     if bulk_failed and not bulk_items:
-        print('  批量失败摘要缺少单条状态码。若需进一步定位，可临时开启 Filebeat elasticsearch 调试日志并重跑检测。')
+        print('  批量失败摘要缺少单条状态码。')
     if not metrics_found:
         print('  未取得近期队列指标，将依据文件偏移和 ES 入库记录判断')
     return master_missing, bulk_failed, sorted(bulk_items)
+
+
+def debug_is_enabled(process):
+    arguments = (process / 'cmdline').read_bytes().decode(errors='replace').strip(chr(0)).split(chr(0))
+    selectors = ''
+    for index, argument in enumerate(arguments):
+        option, equals, value = argument.partition('=')
+        if option in ('-d', '--d'):
+            selectors = value if equals else next(iter(arguments[index + 1:index + 2]), '')
+    return bool({'*', 'elasticsearch'}.intersection(selectors.split(',')))
+
+
+def restart_filebeat():
+    for action in (['daemon-reload'], ['restart', 'filebeat.service']):
+        status, output = run(['systemctl', *action], timeout=60)
+        if status:
+            print_output(output)
+            raise RuntimeError(f'systemctl {" ".join(action)} 失败')
+
+
+def capture_bulk_errors(log_dir):
+    print('\n临时采集 Filebeat Elasticsearch 调试日志', flush=True)
+    if not sys.stdin.isatty():
+        print('  请在终端运行脚本，以便确认是否临时开启调试。')
+        return []
+    if DEBUG_DROP_IN.exists():
+        print(f'  已存在临时配置 {DEBUG_DROP_IN}，请检查是否有另一轮采集正在运行。')
+        return []
+    process, _ = filebeat_process()
+    if process is None:
+        print('  Filebeat 服务未运行，跳过调试采集。')
+        return []
+    try:
+        already_enabled = debug_is_enabled(process)
+        environ = (process / 'environ').read_bytes().decode(errors='replace').split(chr(0)) if not already_enabled else []
+    except OSError as error:
+        print(f'  无法读取 Filebeat 启动参数，{error}')
+        return []
+    if not already_enabled:
+        status, unit = run(['systemctl', 'show', '-p', 'ExecStart', '--value', 'filebeat.service'])
+        if status or not re.search(r'(?:^|\s)\$BEAT_LOG_OPTS(?:\s|$)', unit):
+            print('  Filebeat 服务的启动命令未使用 $BEAT_LOG_OPTS，无法临时开启调试。')
+            return []
+        print('  开启和恢复调试各会重启一次 Filebeat，采集原有流量，可能短暂打断上报。')
+    else:
+        print('  Filebeat 已开启 Elasticsearch 调试，将使用现有调试设置。')
+    print(f'  最多等待 {DEBUG_CAPTURE_SECONDS} 秒，调试明细会保留在主机的 Filebeat 日志中。')
+    try:
+        answer = input('确认采集调试日志？[y/N] ').strip().lower()
+    except EOFError:
+        answer = ''
+    if answer not in ('y', 'yes'):
+        print('  已跳过调试采集。')
+        return []
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    created = False
+    summaries = []
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        started = time()
+        if not already_enabled:
+            old_options = next((item.split('=', 1)[1] for item in environ if item.startswith('BEAT_LOG_OPTS=')), '')
+            if '\n' in old_options or '\r' in old_options:
+                raise RuntimeError('现有 BEAT_LOG_OPTS 包含换行')
+            options = (old_options + ' -d elasticsearch').strip()
+            options = options.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+            DEBUG_DROP_IN.parent.mkdir(parents=True, exist_ok=True)
+            # Defer interrupts until ownership of the new file is recorded.
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                descriptor = os.open(DEBUG_DROP_IN, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+                with os.fdopen(descriptor, 'w') as drop_in:
+                    drop_in.write(f'[Service]\nEnvironment="BEAT_LOG_OPTS={options}"\n')
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+            restart_filebeat()
+            current, _ = filebeat_process()
+            if current is None or not debug_is_enabled(current):
+                raise RuntimeError('重启后未检测到 elasticsearch 调试参数')
+
+        print('  正在等待新的批量写入错误，可按 Ctrl+C 结束采集。', flush=True)
+        deadline = monotonic() + DEBUG_CAPTURE_SECONDS
+        while monotonic() < deadline:
+            for timestamp, source, payload in recent_filebeat_logs(log_dir, started, '(?i)Bulk item insert failed', deadline):
+                message = payload.get('message') if isinstance(payload, dict) else None
+                summary = bulk_item_summary(message) if isinstance(message, str) else None
+                if summary and summary not in summaries:
+                    when = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+                    print_output(f'{when} [{source}] 批量单条写入失败，{summary}')
+                    summaries.append(summary)
+                if len(summaries) == 5:
+                    break
+            if summaries:
+                break
+            sleep(min(4, max(0, deadline - monotonic())))
+        if not summaries:
+            print('  等待期间未捕获到新的批量单条写入错误。')
+    except KeyboardInterrupt:
+        print('\n  已中断调试采集。')
+    except FileExistsError:
+        print(f'  检测到已有临时配置 {DEBUG_DROP_IN}，请检查是否有另一轮采集正在运行。')
+    except (OSError, RuntimeError) as error:
+        print(f'  [异常] 调试采集失败，{error}')
+    finally:
+        # Ignore repeated interrupts while restoring the original service settings.
+        previous_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if created:
+                DEBUG_DROP_IN.unlink(missing_ok=True)
+                restart_filebeat()
+                print('  已撤销临时调试配置并恢复原启动参数。')
+        except (OSError, RuntimeError) as error:
+            print(f'  [异常] 未能恢复 Filebeat，{error}')
+            print(f'  请检查 {DEBUG_DROP_IN}、systemctl daemon-reload 和 systemctl restart filebeat.service。')
+            raise SystemExit(1)
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)
+    return summaries
 
 
 def report_progress(process, registry, sample, identity, position, committed):
@@ -597,6 +732,7 @@ def main():
     parser = argparse.ArgumentParser(description='主机到云监控链路检测')
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
     parser.add_argument('--es-check', action='store_true', help='强制执行 ES 写入端只读检查')
+    parser.add_argument('--debug-capture', action='store_true', help='询问是否临时采集 Filebeat Elasticsearch 调试日志')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('请以 root 运行，以便读取 Filebeat 进程和 registry')
@@ -720,6 +856,8 @@ def main():
     es_findings = []
     if args.es_check or (output_status == 0 and (bulk_failed or bulk_items or ingest == 'delayed')):
         es_findings = report_es_write_checks(*(write_target or (None, None)))
+    if args.debug_capture or (bulk_failed and not bulk_items and process is not None):
+        bulk_items = sorted(set(bulk_items + capture_bulk_errors(log_dir)))
 
     print('\n-----------------------')
     print('分析结果')
@@ -746,7 +884,7 @@ def main():
         else:
             next_step = '尚无样本文件的读取证据。先核对 Filebeat 输入路径、启用状态和读取权限。'
         problems.append(('主机状态入库', evidence, next_step))
-    if (bulk_failed or bulk_items) and not output_status and not es_findings:
+    if (bulk_failed or bulk_items) and not output_status:
         if bulk_items:
             problems.append(('Filebeat 批量写入', '；'.join(bulk_items),
                              '结合第 5 节的时间和索引核对 ES 日志。该批次可能混合多个 Filebeat 输入。'))
